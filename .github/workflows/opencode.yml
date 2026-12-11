@@ -1,0 +1,110 @@
+name: opencode
+
+on:
+  issue_comment:
+    types: [created]
+  pull_request_review_comment:
+    types: [created]
+
+# Для одного issue или PR одновременно выполняется не больше одного запуска.
+# Новые команды встают в очередь, а не отменяют уже начатую работу.
+concurrency:
+  group: opencode-${{ github.event.issue.number || github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  opencode:
+    # Только /oc или /opencode, только от доверенного участника и только не от бота.
+    if: >
+      github.event.comment.user.type != 'Bot' &&
+      contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association) &&
+      (
+        startsWith(github.event.comment.body, '/oc') ||
+        startsWith(github.event.comment.body, '/opencode') ||
+        contains(github.event.comment.body, ' /oc') ||
+        contains(github.event.comment.body, ' /opencode')
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+      issues: write
+    steps:
+      - name: Отклонить pull request из fork
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          NUMBER: ${{ github.event.issue.number || github.event.pull_request.number }}
+          IS_PR: ${{ github.event_name == 'pull_request_review_comment' || github.event.issue.pull_request != null }}
+        run: |
+          set -euo pipefail
+
+          if [ "$IS_PR" != "true" ]; then
+            echo "Событие относится к issue, проверка fork не нужна."
+            exit 0
+          fi
+
+          head_repo=$(gh api "repos/${REPO}/pulls/${NUMBER}" --jq '.head.repo.full_name // ""')
+
+          if [ -z "$head_repo" ]; then
+            echo "::error::Не удалось определить репозиторий источника PR ${NUMBER}."
+            exit 1
+          fi
+
+          if [ "$head_repo" != "$REPO" ]; then
+            echo "::error::PR ${NUMBER} пришёл из fork (${head_repo}). Секреты в fork PR не передаются."
+            exit 1
+          fi
+
+          echo "PR ${NUMBER} из этого же репозитория: ${head_repo}"
+
+      - name: Забрать репозиторий
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Проверить проектные скиллы и docs/agents
+        run: |
+          set -euo pipefail
+          missing=0
+
+          for path in \
+            .agents/skills/to-spec/SKILL.md \
+            .agents/skills/to-tickets/SKILL.md \
+            .agents/skills/implement-spec/SKILL.md; do
+            if [ -f "$path" ]; then
+              echo "ok: $path"
+            else
+              echo "::error::Не найден обязательный скилл: $path"
+              missing=1
+            fi
+          done
+
+          if [ -d docs/agents ]; then
+            echo "ok: docs/agents/"
+            find docs/agents -maxdepth 1 -type f -print
+          else
+            echo "::error::Не найдена директория docs/agents/"
+            missing=1
+          fi
+
+          echo "OpenCode обнаруживает проектные скиллы в .agents/skills/<name>/SKILL.md автоматически."
+          exit "$missing"
+
+      - name: Запустить OpenCode
+        uses: anomalyco/opencode/github@latest
+        env:
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+          # Запрет доступа к путям вне репозитория (OpenCode 1 читает inline-права).
+          OPENCODE_PERMISSION: '{"external_directory":"deny"}'
+          OPENCODE_DISABLE_AUTOUPDATE: "true"
+          # Токен для команды gh внутри агента.
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          # Дешёвая модель для автоматических проверок, рекомендована Хекслетом.
+          # Для максимального качества можно заменить на opencode/gpt-5.3-codex.
+          model: opencode/deepseek-v4.1-flash
+          use_github_token: "false"
+          share: "false"

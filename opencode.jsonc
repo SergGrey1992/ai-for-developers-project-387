@@ -1,5 +1,11 @@
 {
   "$schema": "https://opencode.ai/config.json",
+  // Запрет доступа к файлам и каталогам вне репозитория.
+  // В GitHub Actions то же правило дополнительно задаётся через OPENCODE_PERMISSION,
+  // чтобы ограничение действовало даже при другом наборе конфигов на раннере.
+  "permission": {
+    "external_directory": "deny",
+  },
   "mcp": {
     "servers": {
       // Render MCP: https://render.com/docs/mcp-server
