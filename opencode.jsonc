@@ -1,0 +1,19 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "servers": {
+      // Render MCP: https://render.com/docs/mcp-server
+      // Ключ берётся из переменной окружения RENDER_API_KEY и в файл не записывается.
+      // Сервер выключен по умолчанию: включите его через /mcps (см. README, «Подключение Render MCP»).
+      "render": {
+        "type": "remote",
+        "url": "https://mcp.render.com/mcp",
+        "oauth": false,
+        "headers": {
+          "Authorization": "Bearer {env:RENDER_API_KEY}",
+        },
+        "disabled": true,
+      },
+    },
+  },
+}

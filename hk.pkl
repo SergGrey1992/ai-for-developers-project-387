@@ -1,0 +1,36 @@
+amends "package://github.com/jdx/hk/releases/download/v2.15.0/hk@2.15.0#/Config.pkl"
+
+import "package://github.com/jdx/hk/releases/download/v2.15.0/hk@2.15.0#/Builtins.pkl"
+
+exclude = List(
+  "**/node_modules/**",
+  "**/dist/**",
+  "**/coverage/**",
+  "**/generated/**",
+  "**/.agents/**",
+  "packages/contract/openapi/**",
+  "README.md",
+  ".github/workflows/hexlet-check.yml",
+  "pnpm-lock.yaml",
+)
+
+steps {
+  ["ox_lint"] = (Builtins.ox_lint) {
+    glob = List("**/*.js", "**/*.mjs", "**/*.cjs", "**/*.ts", "**/*.tsx")
+    prefix = List("mise", "exec", "--", "pnpm", "exec")
+  }
+  ["oxfmt"] = (Builtins.oxfmt) {
+    depends = "ox_lint"
+    prefix = List("mise", "exec", "--", "pnpm", "exec")
+  }
+}
+
+hooks {
+  ["pre-push"] {
+    steps {
+      ["check"] {
+        check = "mise run check"
+      }
+    }
+  }
+}

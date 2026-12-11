@@ -1,0 +1,27 @@
+{
+  "name": "call-calendar",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "pnpm run gen && pnpm --parallel --filter @call-calendar/api --filter @call-calendar/web run dev",
+    "build": "pnpm run gen && pnpm --filter @call-calendar/api --filter @call-calendar/web run build",
+    "install:browser": "pnpm --filter @call-calendar/e2e run install:browser",
+    "gen": "pnpm --filter @call-calendar/contract run gen && pnpm --filter @call-calendar/sdk run gen && pnpm --filter @call-calendar/api run gen",
+    "lint": "oxlint --deny-warnings .",
+    "format": "oxfmt .",
+    "format:check": "oxfmt --check .",
+    "typecheck": "pnpm -r run typecheck",
+    "test": "pnpm -r run test",
+    "test:e2e": "pnpm run gen && pnpm --filter @call-calendar/e2e run test:e2e",
+    "check": "pnpm run gen && pnpm run lint && pnpm run format:check && pnpm run typecheck && pnpm run test && pnpm run test:e2e"
+  },
+  "devDependencies": {
+    "oxfmt": "0.81.0",
+    "oxlint": "1.96.0"
+  },
+  "engines": {
+    "node": ">=24.15.0"
+  },
+  "packageManager": "pnpm@12.26.0"
+}

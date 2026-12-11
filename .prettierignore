@@ -1,0 +1,10 @@
+node_modules/
+dist/
+coverage/
+.agents/
+pnpm-lock.yaml
+README.md
+.github/workflows/hexlet-check.yml
+packages/contract/openapi/
+packages/sdk/src/generated/
+apps/api/src/generated/

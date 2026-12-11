@@ -1,0 +1,40 @@
+[tools]
+node = "24.23.0"
+pnpm = "12.26.0"
+hk = "2.15.0"
+
+[tasks.install]
+description = "Установить зависимости из pnpm-lock.yaml и Chromium для Playwright"
+run = "pnpm install --frozen-lockfile && pnpm run install:browser"
+
+[tasks.gen]
+description = "Сгенерировать OpenAPI и TypeScript SDK"
+run = "pnpm run gen"
+
+[tasks.dev]
+description = "Запустить API и web с горячей перезагрузкой"
+run = "pnpm run dev"
+
+[tasks.build]
+description = "Сгенерировать код и собрать приложения"
+run = "pnpm run build"
+
+[tasks.lint]
+description = "Запустить линтер и проверку форматирования"
+run = "pnpm run lint && pnpm run format:check"
+
+[tasks.typecheck]
+description = "Проверить типы во всех пакетах"
+run = "pnpm run typecheck"
+
+[tasks.test]
+description = "Запустить тесты"
+run = "pnpm run test"
+
+[tasks."test:e2e"]
+description = "Браузерный сценарий Playwright на настоящих API и web"
+run = "pnpm run gen && pnpm --filter @call-calendar/e2e run test:e2e"
+
+[tasks.check]
+description = "Генерация кода, линтер, форматирование, типы, тесты и браузерный сценарий"
+run = "pnpm run check"

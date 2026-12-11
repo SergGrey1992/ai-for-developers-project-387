@@ -1,0 +1,24 @@
+.git
+.github
+.idea
+.agents
+.env
+.env.*
+**/node_modules
+**/dist
+**/coverage
+**/*.tsbuildinfo
+test-results
+playwright-report
+.DS_Store
+
+# Генерируются в образе командой `pnpm run gen`
+packages/contract/openapi
+packages/sdk/src/generated
+apps/api/src/generated
+
+docs
+skills-lock.json
+
+# Локальная конфигурация OpenCode (может содержать ключ)
+opencode.jsonc

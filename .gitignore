@@ -1,0 +1,17 @@
+node_modules/
+dist/
+coverage/
+*.tsbuildinfo
+.DS_Store
+.idea/
+.env
+.env.local
+
+# Сгенерированные артефакты: создаются командой `mise run gen`
+packages/contract/openapi/
+packages/sdk/src/generated/
+apps/api/src/generated/
+
+# Артефакты Playwright
+test-results/
+playwright-report/
