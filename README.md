@@ -259,7 +259,7 @@ PAT публикует от имени своего владельца, поэт
 
 - Только участники с `author_association` `OWNER`, `MEMBER` или `COLLABORATOR`. Окончательную проверку прав `admin`/`write` выполняет сам OpenCode.
 - Комментарии ботов игнорируются (`comment.user.type != 'Bot'`).
-- Pull request из fork отклоняется до запуска агента: шаг проверки идёт раньше `actions/checkout` и раньше шага с `OPENCODE_API_KEY`, поэтому ключ модели в fork PR не передаётся. Для PR из этого же репозитория источник проверяется через `gh` и `GITHUB_TOKEN`.
+- Pull request из fork отклоняется до запуска агента: шаг проверки идёт раньше `actions/checkout` и раньше шага с `DEEPSEEK_API_KEY`, поэтому ключ модели в fork PR не передаётся. Для PR из этого же репозитория источник проверяется через `gh` и `GITHUB_TOKEN`.
 
 ### Права и ограничения
 
@@ -399,7 +399,7 @@ PAT публикует от имени своего владельца, поэт
 | 20 | re-run запуска, первая попытка которого отменена до старта | первая попытка считается |
 | 21 | обычное issue без `GH_ISSUES_TOKEN` | `infra`, предупреждение без бюджета PR |
 
-Прогон: `bash .github/workflows/testdata/run_tests.sh` из корня репозитория (нужны `ruby`, `python3` и версия Node.js из mise; сетевые вызовы GitHub подменяются). Результат на момент проверки: **21 пройден, 0 провалено**. `testdata/fake_gh.py` и `testdata/run_tests.sh` — вспомогательные файлы, не часть production-workflow; `opencode.yml` их не запускает.
+Прогон: `bash .github/workflows/testdata/run_tests.sh` из корня репозитория (нужны `ruby`, `python3` и версия Node.js из mise; сетевые вызовы GitHub подменяются). Проверка также сверяет модель и секрет в обоих workflow. Результат на момент проверки: **21 пройден, 0 провалено**. `testdata/fake_gh.py` и `testdata/run_tests.sh` — вспомогательные файлы, не часть production-workflow; `opencode.yml` их не запускает.
 
 ### План настоящей проверки в GitHub Actions
 
@@ -411,17 +411,18 @@ PAT публикует от имени своего владельца, поэт
 
 ### Модель и секрет
 
-- Модель: `opencode/deepseek-v4.1-flash` (OpenCode Console, провайдер `opencode`). Модель платная: $0.12 за 1 млн входных токенов, $0.0024 за 1 млн кэшированных входных и $0.48 за 1 млн выходных. Цены — из `https://opencode.ai/inference/v1/models` на 11.12.2026.
-- В пространстве **Hexlet Students** у студента личный бюджет $20 в месяц. Запросы из GitHub Actions тратят его так же, как запросы в терминале; остаток виден в Console на вкладке **Overview**.
-- Хекслет рекомендует `deepseek-v4.1-flash` для автоматических проверок: она справляется с ревью и стоит заметно дешевле `gpt-5.3-codex`. Если нужно максимальное качество, модель можно заменить на `opencode/gpt-5.3-codex`, но расход бюджета будет выше. Этот workflow запускается только по команде, поэтому каждый запуск всё равно списывается с бюджета.
-- Секрет: `OPENCODE_API_KEY`. Ключ создаётся в [OpenCode Console](https://opencode.ai/console): меню аккаунта → **Account** → **Personal API keys** → **Add API key**. В поле **Workspace** выберите **Hexlet Students**, иначе запросы уйдут в личное пространство. Скопируйте ключ (`oc_sk_...`) сразу после создания — он показывается один раз.
-- Добавьте ключ в **Settings → Secrets and variables → Actions → New repository secret** с именем `OPENCODE_API_KEY`; в workflow и репозитории ключ не хранится.
+- `/oc` и независимое авторевью используют `deepseek/deepseek-flash` через прямой [API DeepSeek](https://api-docs.deepseek.com/). В запросе провайдера модель называется `deepseek-flash`.
+- Добавьте ключ из [DeepSeek Platform](https://platform.deepseek.com/api_keys) в **Settings → Secrets and variables → Actions** с именем `DEEPSEEK_API_KEY`. Для операций `/oc` в GitHub отдельно нужен `GH_ISSUES_TOKEN`.
+- DeepSeek списывает запросы со своего баланса по [тарифам API](https://api-docs.deepseek.com/quick_start/pricing/). Лимит трёх запусков относится к `/oc` в PR. Один запуск агента может сделать несколько запросов к API. Команды в issue и независимое авторевью в этот лимит не входят.
+Совместимость закреплённых OpenCode 1.19.6 и 2.3.2 проверяется отдельно с локальной заглушкой API. Передайте пути к двум официальным бинарникам:
 
-Если в логах появилось `429 Policy budget exceeded`, месячный бюджет исчерпан: новый ключ не поможет, нужно дождаться первого числа или обратиться к куратору. `401` означает, что ключ истёк или отозван.
+```bash
+python3 .github/workflows/testdata/check-deepseek-cli.py /path/to/opencode-1.19.6 /path/to/opencode-2.3.2
+```
 
-Для авторизации `/oc` в этом репозитории используется `GH_ISSUES_TOKEN`.
+Тест проверяет модель в каталоге CLI, чтение тестового файла и передачу результата инструмента и `reasoning_content` в следующем запросе. Нужен доступ к локальному порту, ключ DeepSeek не нужен.
 
-Подробности про пространство Hexlet Students, бюджет и ключ для Actions — в [справке Хекслета](https://help.hexlet.io/ai/opencode).
+Для проверки с настоящим DeepSeek запустите в Actions из отдельной ветки без PR минимальный `opencode run` с тестовым файлом. Сначала проверьте 1.19.6, затем отдельно 2.3.2 с `--standalone --archived --agent ci-reviewer`. Успех — в логе есть чтение файла и точная контрольная строка из него. На одну версию ожидаются два запроса для чтения и ответа, возможен отдельный запрос для заголовка сессии.
 
 ### Где смотреть результаты
 
@@ -437,12 +438,12 @@ Workflow `.github/workflows/opencode-review.yml` запускается на `pu
 - **Критерии:** `REVIEW.md` из базовой ветки, чтобы PR не мог ослабить чек-лист. Если файла в базовой ветке нет, берётся версия из PR.
 - **Контекст:** описание PR, комментарии и ревью, полный diff, связанные issue из ссылок `#123` в описании.
 - **Агент:** `ci-reviewer`, только чтение: запрещены `edit`, `shell`, `subagent`, `webfetch`, `websearch`; разрешены `read`, `glob`, `grep`. Конфиг записывается в `/etc/opencode/opencode.json` на раннере, поэтому проектный `opencode.jsonc` из PR не может ослабить права.
-- **Модель:** `opencode/deepseek-v4.1-flash`, тот же секрет `OPENCODE_API_KEY`.
+- **Модель:** `deepseek/deepseek-flash`, секрет `DEEPSEEK_API_KEY`.
 - **Клиент:** обычный OpenCode CLI 2.3.2, `opencode run --standalone --archived --agent ci-reviewer`. Не action и не V1-ветка.
 - **Тайм-аут:** 18 минут на сам запуск и 20 минут на шаг. При тайм-ауте публикуется комментарий, ревью не выдумывается.
 - **Отмена устаревшего ревью:** `concurrency` по номеру PR с `cancel-in-progress: true`. Новый коммит отменяет ревью предыдущего.
 - **Защита от изменений:** после запуска workflow проверяет `git status --porcelain`; если агент изменил рабочее дерево, ревью не публикуется. У job только `contents: read`, `pull-requests: write`, `issues: write`.
-- **Fork:** по [официальной документации GitHub](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request) секреты репозитория (кроме `GITHUB_TOKEN`) **не передаются** воркфлоу, запущенному `pull_request` из форка: «With the exception of `GITHUB_TOKEN`, secrets are not passed to the runner when a workflow is triggered from a forked repository. The `GITHUB_TOKEN` has read-only permissions in pull requests from forked repositories.» Это значит, что `OPENCODE_API_KEY` и так не дошёл бы до раннера для fork PR — он просто пуст, и шаг `opencode run` упал бы с ошибкой авторизации. Явный guard `head.repo.full_name == github.repository` всё равно оставлен: без него job тратил бы время раннера на заведомо обречённый запуск и выдавал бы в PR невнятную ошибку вместо явного пропуска. Draft PR тоже пропускаются до `ready_for_review`.
+- **Fork и черновики:** явный guard проверяет, что PR открыт из этого же репозитория и выведен из черновика. GitHub также [ограничивает передачу секретов](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request) для PR из fork.
 - **PR агента:** PR, которые `/oc` создаёт и пушит через свой GitHub App, физически находятся в этом же репозитории (`head.repo.full_name == github.repository` истинно), поэтому попадают под тот же триггер `pull_request` и ревьюются наравне с PR человека — отдельного обхода для них нет.
 
 Авторевью — рекомендация, а не замена человеческому ревью. Оно не блокирует мерж; обязательными стоит делать только `CI` и `Browser Check`.
@@ -489,7 +490,7 @@ Workflow не запускает разбор, если:
 
 ### Права и ограничения
 
-- **Модель и секрет:** та же модель `opencode/deepseek-v4.1-flash` и тот же секрет `OPENCODE_API_KEY`, что и у workflow комментариев; отдельный ключ не нужен.
+- **Модель и секрет:** `opencode/deepseek-v4.1-flash` через OpenCode Console, секрет `OPENCODE_API_KEY`.
 - **Авторизация:** `use_github_token: true` — action использует `GITHUB_TOKEN` раннера, а не OIDC-обмен. Поэтому `id-token: write` не нужен; достаточно `contents: read` и `issues: write`. Токен передаётся агенту как `GITHUB_TOKEN` и `GH_TOKEN`; прав на запись в код и создание PR у него нет.
 - **Тайм-аут:** проверка меток — 5 минут, разбор — 15 минут.
 - **Параллельность:** `concurrency` с группой на репозиторий и `cancel-in-progress: false` — одновременно выполняется не больше одного разбора; запуски, пришедшие во время разбора, ждут, а GitHub хранит только один ожидающий запуск на группу.

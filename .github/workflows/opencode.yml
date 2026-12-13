@@ -391,8 +391,8 @@ jobs:
         timeout-minutes: 25
         run: opencode github run
         env:
-          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
-          MODEL: opencode/deepseek-v4.1-flash
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          MODEL: deepseek/deepseek-flash
           USE_GITHUB_TOKEN: "true"
           SHARE: "false"
           # Единственный токен для GitHub-операций этого шага: и для

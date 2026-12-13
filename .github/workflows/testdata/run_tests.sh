@@ -17,12 +17,24 @@ ruby -ryaml -e '
   wf = YAML.respond_to?(:unsafe_load_file) ? YAML.unsafe_load_file(ARGV[0]) : YAML.load_file(ARGV[0])
   admission = wf.fetch("jobs").fetch("admission").fetch("steps").first
   abort "run-name and admission must reuse the same expression" unless wf.fetch("run-name") == admission.fetch("env").fetch("RUN_NAME")
+  model = "deepseek/deepseek-flash"
+  secret = "${{ secrets.DEEPSEEK_API_KEY }}"
+  command_step = wf.fetch("jobs").fetch("opencode").fetch("steps").find { |s| s["id"] == "model" }
+  review_wf = YAML.respond_to?(:unsafe_load_file) ? YAML.unsafe_load_file(ARGV[5]) : YAML.load_file(ARGV[5])
+  review_step = review_wf.fetch("jobs").fetch("review").fetch("steps").find { |s| s["id"] == "review" }
+  [command_step, review_step].each do |step|
+    env = step.fetch("env")
+    abort "expected only the direct DeepSeek key" unless env["DEEPSEEK_API_KEY"] == secret && !env.key?("OPENCODE_API_KEY")
+  end
+  abort "expected the DeepSeek model for /oc" unless command_step.fetch("env")["MODEL"] == model
+  abort "expected the DeepSeek model for review" unless review_step.fetch("run").match?(/--model #{Regexp.escape(model)}\s/)
+  puts "PASS: команды и авторевью используют прямой провайдер DeepSeek"
   step = wf.fetch("jobs").fetch("opencode").fetch("steps").find { |s| s["id"] == "gate" }
   File.write(ARGV[1], step.fetch("run"))
   File.write(ARGV[2], admission.fetch("run"))
   File.write(ARGV[3], wf.fetch("run-name"))
   File.write(ARGV[4], wf.fetch("jobs").fetch("report").fetch("steps").first.fetch("run"))
-' "$ROOT/.github/workflows/opencode.yml" "$TMP/gate.sh" "$TMP/admission.sh" "$TMP/run-name.txt" "$TMP/report.sh"
+' "$ROOT/.github/workflows/opencode.yml" "$TMP/gate.sh" "$TMP/admission.sh" "$TMP/run-name.txt" "$TMP/report.sh" "$ROOT/.github/workflows/opencode-review.yml"
 
 mise exec -- node "$SCRIPT_DIR/check-comment-admission.cjs" "$TMP/run-name.txt"
 
