@@ -1,0 +1,94 @@
+name: DeepSeek direct one-shot smoke
+run-name: DeepSeek Flash direct one-shot smoke
+
+on:
+  push:
+    branches: [infra/deepseek-direct-smoke-20261213]
+
+permissions: {}
+
+jobs:
+  smoke:
+    if: ${{ github.event.created && github.run_attempt == '1' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Send one request and verify tool call
+        env:
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import datetime
+          import http.client
+          import json
+          import os
+
+          api_key = os.environ.get("DEEPSEEK_API_KEY")
+          if not api_key:
+              print("key_available=false", flush=True)
+              raise SystemExit(1)
+
+          payload = {
+              "model": "deepseek-flash",
+              "messages": [{"role": "user", "content": "Call ping with value ok."}],
+              "max_tokens": 64,
+              "stream": False,
+              "thinking": {"type": "disabled"},
+              "tools": [{
+                  "type": "function",
+                  "function": {
+                      "name": "ping",
+                      "parameters": {
+                          "type": "object",
+                          "properties": {"value": {"type": "string"}},
+                          "required": ["value"],
+                          "additionalProperties": False,
+                      },
+                  },
+              }],
+              "tool_choice": {"type": "function", "function": {"name": "ping"}},
+          }
+          connection = http.client.HTTPSConnection("api.deepseek.com", timeout=30)
+          try:
+              now = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+              print(f"request_utc={now}", flush=True)
+              connection.request(
+                  "POST", "/chat/completions", body=json.dumps(payload),
+                  headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+              )
+              response = connection.getresponse()
+              print(f"http_status={response.status}", flush=True)
+              if response.status != 200:
+                  print("tool_call=not_evaluated")
+                  raise SystemExit(1)
+
+              body = json.loads(response.read(131072))
+              usage = body.get("usage")
+              if isinstance(usage, dict):
+                  for field in ("prompt_tokens", "completion_tokens", "total_tokens",
+                                "prompt_cache_hit_tokens", "prompt_cache_miss_tokens"):
+                      value = usage.get(field)
+                      if type(value) is int and 0 <= value <= 1000000:
+                          print(f"{field}={value}")
+
+              choice, = body["choices"]
+              calls = choice["message"].get("tool_calls") or []
+              passed = (
+                  choice.get("finish_reason") == "tool_calls"
+                  and len(calls) == 1
+                  and calls[0]["type"] == "function"
+                  and calls[0]["function"]["name"] == "ping"
+                  and json.loads(calls[0]["function"]["arguments"]) == {"value": "ok"}
+              )
+              print("tool_call=pass" if passed else "tool_call=fail")
+              raise SystemExit(0 if passed else 1)
+          except (OSError, http.client.HTTPException):
+              print("diagnostic=transport_error")
+              raise SystemExit(1)
+          except (AttributeError, KeyError, TypeError, ValueError):
+              print("tool_call=invalid_response")
+              raise SystemExit(1)
+          finally:
+              connection.close()
+          PY
