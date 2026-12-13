@@ -1,0 +1,75 @@
+name: OpenCode key smoke test
+
+on:
+  push:
+    branches: [infra/opencode-key-smoke-20261213]
+
+permissions: {}
+
+jobs:
+  request:
+    if: github.repository == 'SergGrey1992/ai-for-developers-project-387' && github.event.created && github.run_attempt == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Send one short model request
+        env:
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+          import urllib.error
+          import urllib.request
+
+          key = os.environ.get("OPENCODE_API_KEY")
+          if not key:
+              sys.exit("OPENCODE_API_KEY unavailable to this job")
+          print("OPENCODE_API_KEY present in this job", flush=True)
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, request, fp, code, message, headers, new_url):
+                  return None
+
+          payload = {
+              "model": "deepseek-v4.1-flash",
+              "messages": [{"role": "user", "content": "Return exactly OK and nothing else."}],
+              "reasoning_effort": "none",
+              "max_tokens": 128,
+              "stream": False,
+          }
+          request = urllib.request.Request(
+              "https://opencode.ai/inference/openai/v1/chat/completions",
+              data=json.dumps(payload).encode(),
+              headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+              method="POST",
+          )
+          opener = urllib.request.build_opener(NoRedirect)
+          try:
+              with opener.open(request, timeout=45) as response:
+                  status = response.status
+                  data = json.load(response)
+          except urllib.error.HTTPError as error:
+              sys.exit(f"Model request returned HTTP {error.code}; response body withheld")
+          except (urllib.error.URLError, TimeoutError, ValueError):
+              sys.exit("Model request failed or returned invalid JSON; details withheld")
+
+          print(f"HTTP {status}")
+          usage = data.get("usage") or {}
+          for field in ("prompt_tokens", "completion_tokens", "total_tokens"):
+              if type(usage.get(field)) is int:
+                  print(f"{field}={usage[field]}")
+          details = usage.get("prompt_tokens_details") or {}
+          if type(details.get("cached_tokens")) is int:
+              print(f"cached_tokens={details['cached_tokens']}")
+          for source in (usage, data):
+              if type(source.get("cost")) in (int, float):
+                  print(f"reported_cost={source['cost']}")
+                  break
+          choices = data.get("choices") or []
+          if choices and (choices[0].get("message", {}).get("content") or "").strip() == "OK":
+              print("Expected model response: OK")
+          else:
+              sys.exit("The model returned an unexpected answer; response body withheld")
+          PY
