@@ -469,6 +469,8 @@ jobs:
             echo "### ${title}"
             echo
             echo "${body}"
+            echo
+            printf -- '- Статус: `%s`\n' "$status"
             if [ "$IS_PR" = "true" ] && [ "$status" != "limit_exhausted" ]; then
               echo "Эта попытка учитывается в бюджете из трёх для PR."
             fi
@@ -484,4 +486,5 @@ jobs:
             echo "_Сообщение создано автоматически; модель для него не вызывалась._"
           } > "$RUNNER_TEMP/comment.md"
 
-          gh issue comment "$NUMBER" --repo "$REPO" --body-file "$RUNNER_TEMP/comment.md"
+          gh api --method POST "repos/$REPO/issues/$NUMBER/comments" \
+            --field "body=@$RUNNER_TEMP/comment.md" --jq '.html_url'
