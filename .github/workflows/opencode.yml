@@ -368,68 +368,10 @@ jobs:
         if: always()
         run: echo "epoch=$(date +%s)" >> "$GITHUB_OUTPUT"
 
-      # Закреплённая версия добавляет штатный футер [github run] к ответам
-      # и ошибкам до публикации. Допуск комментария распознаёт этот футер.
-      - name: Установить OpenCode 1.19.6
-        if: steps.gate.outputs.allowed == 'true'
-        run: |
-          set -euo pipefail
-          bin_dir="$RUNNER_TEMP/opencode-bin"
-          mkdir -p "$bin_dir"
-          curl --fail --silent --show-error --location \
-            https://github.com/anomalyco/opencode/releases/download/v1.19.6/opencode-linux-x64.tar.gz \
-            --output "$bin_dir/opencode.tar.gz"
-          printf '%s  %s\n' 47734e08968b30cc22a0bffb6d9feeed76ad4aa743213a12122040392d09a057 "$bin_dir/opencode.tar.gz" |
-            sha256sum --check
-          tar -xzf "$bin_dir/opencode.tar.gz" -C "$bin_dir" opencode
-          echo "$bin_dir" >> "$GITHUB_PATH"
-
-      - name: Запустить OpenCode
+      - name: Заглушка модели для проверки лимита
         id: model
         if: steps.gate.outputs.allowed == 'true'
-        continue-on-error: true
-        timeout-minutes: 25
-        run: opencode github run
-        env:
-          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
-          MODEL: deepseek/deepseek-flash
-          USE_GITHUB_TOKEN: "true"
-          SHARE: "false"
-          # Единственный токен для GitHub-операций этого шага: и для
-          # CLI OpenCode (push, PR, комментарии), и для gh-команд агента
-          # (to-spec, to-tickets). Это НЕ secrets.GITHUB_TOKEN: даже имея
-          # только actions: read (как у job'а целиком — см. permissions),
-          # агент мог бы прочитать историю opencode.yml, на которой теперь
-          # держится бюджет попыток; GH_ISSUES_TOKEN не несёт Actions-прав
-          # вовсе, поэтому даже чтение истории ему недоступно.
-          #
-          # GH_ISSUES_TOKEN — fine-grained PAT, созданный вручную владельцем
-          # репозитория только с правами Issues: write, Pull requests: write,
-          # Contents: write, Metadata: read на этот репозиторий; БЕЗ Actions.
-          # gate-шаг уже проверил, что секрет задан, и остановил запуск этого
-          # шага раньше, если нет (см. «Проверить лимит попыток»), поэтому
-          # здесь он гарантированно не пуст.
-          #
-          # CLI OpenCode читает именно GITHUB_TOKEN при
-          # USE_GITHUB_TOKEN: "true"; gh CLI внутри агента признаёт оба имени
-          # и предпочитает GH_TOKEN — ставим оба на одно и то же значение.
-          GITHUB_TOKEN: ${{ secrets.GH_ISSUES_TOKEN }}
-          GH_TOKEN: ${{ secrets.GH_ISSUES_TOKEN }}
-          # Запрет доступа к путям вне репозитория (OpenCode 1 читает inline-права)
-          # и защита от обхода через bash, даже если GH_ISSUES_TOKEN случайно
-          # получит лишние права: явный запрет на команды Actions API.
-          # Порядок внутри "bash" важен: правила матчатся по очереди, и
-          # последнее совпадение побеждает, поэтому "*" идёт первым, а
-          # конкретные запреты — после него (иначе "*":"allow" в конце
-          # перекрыл бы все deny).
-          OPENCODE_PERMISSION: >-
-            {"external_directory":"deny","bash":{
-              "*":"allow",
-              "gh run *":"deny","gh workflow *":"deny",
-              "gh api *actions*":"deny","gh cache *":"deny",
-              "gh secret *":"deny","gh variable *":"deny"
-            }}
-          OPENCODE_DISABLE_AUTOUPDATE: "true"
+        run: echo "MODEL_STUB=true"
 
       - name: Определить статус вызова
         id: status
