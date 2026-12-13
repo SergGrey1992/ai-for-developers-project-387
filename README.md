@@ -240,7 +240,7 @@ JSON
 
 ## OpenCode в комментариях
 
-Workflow `.github/workflows/opencode.yml` запускает [OpenCode](https://opencode.ai/docs/github/) прямо на раннере GitHub Actions по команде в комментарии. Агент читает issue или pull request, отвечает в ветке и может предложить изменения. Официальная GitHub-интеграция OpenCode описана в V1-документации; action `anomalyco/opencode/github@latest` устанавливает OpenCode 1.x. Отдельное авторевью ниже использует обычный CLI OpenCode 2.x.
+Workflow `.github/workflows/opencode.yml` запускает [OpenCode](https://opencode.ai/docs/github/) прямо на раннере GitHub Actions по команде в комментарии. Агент читает issue или pull request, отвечает в ветке и может предложить изменения. Workflow запускает закреплённый CLI OpenCode 1.19.6 с проверкой SHA256 архива. Отдельное авторевью ниже использует обычный CLI OpenCode 2.x.
 
 ### События и команды
 
@@ -249,7 +249,11 @@ Workflow реагирует только на новые комментарии:
 - `issue_comment` — комментарий к issue или pull request;
 - `pull_request_review_comment` — комментарий к строке кода в pull request.
 
-Команда должна начинать комментарий или идти после пробела: `/oc ...` или `/opencode ...`. Регистр команд — строчный.
+Команда `/oc` или `/opencode` должна начинать комментарий. После неё допустим конец комментария, пробел, табуляция или перенос строки. Регистр букв значения не имеет.
+
+Workflow пропускает штатные ответы OpenCode с футером `[github run]` со ссылкой на запуск этого репозитория. Закреплённая версия CLI добавляет этот футер до публикации ответа или ошибки. При прямом вызове `gh` или API агент добавляет `<!-- opencode-agent-reply -->` первой строкой. Статусные сообщения workflow также содержат эту метку.
+
+PAT публикует от имени своего владельца, поэтому автор комментария сам по себе не отличает человека от агента. Эти признаки защищают от случайного повторного запуска. Вручную добавленная метка тоже подавит команду. Прямой вызов API с PAT в обход соглашения о метке может породить комментарий, который выглядит как новая команда.
 
 ### Кто может запускать
 
@@ -268,14 +272,14 @@ Workflow реагирует только на новые комментарии:
 - `timeout-minutes: 40` ограничивает job; шаг модели — 25 минут.
 - `concurrency` с ключом по номеру issue или PR, `cancel-in-progress: false` и `queue: max`: одновременно выполняется не более одного запуска, остальные ждут своей очереди (до 100 одновременно ожидающих). `queue: max` обязателен: по умолчанию (`queue: single`, документация GitHub — [«Control the concurrency of workflows and jobs»](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency#example-queueing-multiple-pending-runs)) в очереди ждёт не больше одного `pending`-запуска: «any existing pending job or workflow run in the same group is canceled and replaced» — третья команда, пришедшая, пока вторая ещё ждёт, тихо отменила бы вторую, без ledger-записи и без ответа автору. С `queue: max` такого не происходит. Это же исключает параллельный обход лимита: пока один `/oc` выполняется, следующий не стартует и не может прочитать тот же счётчик до того, как он обновится.
   - ⚠️ Текущая локальная версия `actionlint` (1.7.12) не знает ключ `queue` и помечает его как синтаксическую ошибку — это известная, открытая проблема инструмента ([rhysd/actionlint#657](https://github.com/rhysd/actionlint/issues/657)), не ошибка GitHub Actions: `queue` официально документирован и будет принят раннером. Локальная проверка запускалась с игнорированием именно этого правила.
-- `external_directory: deny` задан в проектном `opencode.jsonc` и дополнительно передаётся в Actions через `OPENCODE_PERMISSION`. Это запрещает агенту доступ к путям вне репозитория; дублирование в workflow гарантирует правило даже при другом наборе конфигов на раннере. V1-ветка action читает `opencode.jsonc` и накладывает `OPENCODE_PERMISSION` поверх него.
+- `external_directory: deny` задан в проектном `opencode.jsonc` и дополнительно передаётся в Actions через `OPENCODE_PERMISSION`. Это запрещает агенту доступ к путям вне репозитория; дублирование в workflow гарантирует правило даже при другом наборе конфигов на раннере. CLI OpenCode 1.x читает `opencode.jsonc` и накладывает `OPENCODE_PERMISSION` поверх него.
 
 ### Отдельный токен для gh и для самого action внутри агента
 
-Шаг модели аутентифицируется ровно одним способом — `GH_ISSUES_TOKEN`, который подставляется и как `GITHUB_TOKEN` (для самого `anomalyco/opencode/github@latest`, `use_github_token: "true"`), и как `GH_TOKEN` (для команд `gh`, которые агент выполняет сам — `to-spec`, `to-tickets`, обычные комментарии/метки). OIDC-обмен на токен GitHub App `opencode-agent` для этого шага не используется вовсе — почему, см. «Модель угроз счётчика».
+Шаг модели аутентифицируется ровно одним способом — `GH_ISSUES_TOKEN`, который подставляется и как `GITHUB_TOKEN` (для CLI OpenCode с `USE_GITHUB_TOKEN: "true"`), и как `GH_TOKEN` (для команд `gh`, которые агент выполняет сам — `to-spec`, `to-tickets`, обычные комментарии/метки). OIDC-обмен на токен GitHub App `opencode-agent` для этого шага не используется вовсе — почему, см. «Модель угроз счётчика».
 
 - `GH_ISSUES_TOKEN` — fine-grained personal access token, который нужно создать вручную (владелец репозитория, **Settings → Developer settings → Personal access tokens → Fine-grained tokens**), ограничить **Repository access** только этим репозиторием и выдать **Repository permissions**: `Issues: Read and write`, `Pull requests: Read and write`, `Contents: Read and write`, `Metadata: Read-only` — и ничего из `Actions`. `Contents: Read and write` обязателен (а не «read-only», как в более ранней версии этого README): без OIDC этот же токен — единственный способ для агента запушить ветку и открыть PR при реализации спецификации. Добавить токен как **Settings → Secrets and variables → Actions → New repository secret** с именем `GH_ISSUES_TOKEN`.
-- **Секрет обязателен, и это проверяется до вызова модели.** Без OIDC у шага модели нет запасного способа аутентифицироваться — без `GH_ISSUES_TOKEN` вызов `anomalyco/opencode/github@latest` с `use_github_token: "true"` гарантированно падает на старте с ошибкой «GITHUB_TOKEN environment variable is not set», ещё до какой-либо полезной работы. Поэтому gate-шаг проверяет `secrets.GH_ISSUES_TOKEN != ''` **в самом начале, до подсчёта истории**: если секрета нет, публикуется комментарий с точным списком нужных прав PAT, статус выставляется в `infra`, а модель не вызывается. **Честно: это не освобождает попытку из бюджета** — job всё равно считается допущенным (его `if:` про бота/доверие/команду, а не про наличие секрета), и при следующем `/oc` этот запуск попадёт в подсчёт истории как «не skipped», то есть как использованная попытка. Подробнее — в «Лимит вызовов модели».
+- **Секрет обязателен, и это проверяется до вызова модели.** Без OIDC у шага модели нет запасного способа аутентифицироваться — без `GH_ISSUES_TOKEN` вызов `opencode github run` с `USE_GITHUB_TOKEN: "true"` гарантированно падает на старте с ошибкой «GITHUB_TOKEN environment variable is not set», ещё до какой-либо полезной работы. Поэтому gate-шаг проверяет `secrets.GH_ISSUES_TOKEN != ''` **в самом начале, до подсчёта истории**: если секрета нет, публикуется комментарий с точным списком нужных прав PAT, статус выставляется в `infra`, а модель не вызывается. **Для PR такая попытка учитывается в бюджете** — job всё равно считается допущенным (его `if:` про бота/доверие/команду, а не про наличие секрета), и при следующем `/oc` этот запуск попадёт в подсчёт истории как «не skipped», то есть как использованная попытка. Подробнее — в «Лимит вызовов модели».
 - Дополнительный технический барьер — `OPENCODE_PERMISSION.bash`: команды `gh run *`, `gh workflow *`, `gh api *actions*`, `gh cache *`, `gh secret *`, `gh variable *` явно запрещены агенту независимо от того, какой фактический токен окажется в `GH_TOKEN`. Это защита на случай, если `GH_ISSUES_TOKEN` однажды создадут с более широкими правами, чем нужно, а не замена корректного скоупа токена: правило матчится по тексту команды (`bash -c "..."`, прямой `curl`/`git` с руками собранным заголовком авторизации могут его обойти), так что это подстраховка, а не гарантия.
 - **Создание `GH_ISSUES_TOKEN` — ручной шаг.** Агент не может создать fine-grained PAT сам: это требует интерактивного входа в GitHub UI. Пока секрет не создан, `/oc` отвечает комментарием `infra` и не вызывает модель вовсе (см. выше).
 - **Побочный эффект:** комментарии, коммиты и PR от `/oc` теперь атрибутируются владельцу `GH_ISSUES_TOKEN` (аккаунту, создавшему PAT), а не боту `opencode-agent[bot]`, как было бы при OIDC-обмене. Это сознательный компромисс в пользу закрытия пути самостоятельного получения токена агентом (см. ниже), а не побочный баг.
@@ -335,10 +339,10 @@ Workflow реагирует только на новые комментарии:
 
 - [«Variables reference»](https://docs.github.com/en/actions/reference/workflows-and-actions/variables#default-environment-variables) перечисляет все переменные окружения, которые GitHub Actions выставляет автоматически каждому шагу (`GITHUB_SHA`, `GITHUB_REF` и т. д.) — `GITHUB_TOKEN` в этом списке нет. Он не является «обычной» переменной окружения и не появляется в процессе шага сам по себе.
 - `GITHUB_TOKEN` — это секрет и контекст (`${{ secrets.GITHUB_TOKEN }}` / `${{ github.token }}`), который должен быть явно подставлен в `env`/`with` конкретного шага; «An action can access the GITHUB_TOKEN through the `github.token` context even if the workflow does not explicitly pass the `GITHUB_TOKEN` to the action» ([«Use GITHUB_TOKEN for authentication in workflows»](https://docs.github.com/en/actions/tutorials/authenticate-with-github_token)) — это предупреждение относится к тому, что САМ экшен может сослаться на контекст внутри своего `action.yml` (например, как `actions/checkout` делает для входа `token: ${{ github.token }}` по умолчанию), а не к тому, что токен сам просачивается в окружение процесса.
-- `anomalyco/opencode/github@latest` — composite-экшен. Для composite-экшенов `secrets`-контекст официально недоступен вовсе: «The secrets context is not available for composite actions due to security reasons. If you want to pass a secret to a composite action, you need to do it explicitly as an input» ([«Contexts reference»](https://docs.github.com/en/actions/reference/workflows-and-actions/contexts#secrets-context)). Я прочитал его `action.yml` ([anomalyco/opencode `github/action.yml`](https://github.com/anomalyco/opencode)) — там нет входа `token` с дефолтом `${{ github.token }}` (в отличие от `actions/checkout`), и единственные `env`, которые он прокидывает дальше в свой процесс `opencode github run` — это `MODEL`, `AGENT`, `SHARE`, `PROMPT`, `USE_GITHUB_TOKEN`, `MENTIONS`, `VARIANT`, `OIDC_BASE_URL`. Ни один из них не несёт токен.
+- Шаг модели запускает локально установленный CLI OpenCode через `run:` и передаёт ему `GH_ISSUES_TOKEN` в переменных `GITHUB_TOKEN` и `GH_TOKEN`.
 - Токены, заданные в `env:` ДРУГИХ шагов этого же job'а (gate, `report`), не переживают границу шага: GitHub Actions не разделяет `env:` шага между шагами — только запись в файл `$GITHUB_ENV` переживает остаток job'а, а наши шаги в `$GITHUB_ENV` ничего не пишут.
 - Вывод: ambient `GITHUB_TOKEN`/`secrets.GITHUB_TOKEN` (с `actions: write`) структурно недоступен шагу модели ни через `github.token`, ни через дефолтные входы экшена, ни через файлы/переменные среды, унаследованные от других шагов — при условии, что мы сами не подставим его явно (а мы этого не делаем).
-- **Что НЕ проверено:** это анализ документации и исходников экшена, а не эмпирический прогон в реальном GitHub Actions (чтобы не тратить платные вызовы модели, workflow не запускался). Поведение `opencode github run` внутри самого бинарника OpenCode 1.x не проаудировано построчно — вывод опирается на то, что composite-экшен физически не получает `secrets.GITHUB_TOKEN`, если мы не передаём его сами.
+- **Что НЕ проверено:** это анализ документации и исходников экшена, а не эмпирический прогон в реальном GitHub Actions (чтобы не тратить платные вызовы модели, workflow не запускался). Для авторизации CLI явно получает только `GH_ISSUES_TOKEN`. Этот путь ещё предстоит проверить в живом прогоне Actions.
 
 **А токен GitHub App `opencode-agent` (OIDC) — это отдельный, более серьёзный вопрос, и здесь я не могу заявить, что он недоступен агенту.** Более раннее утверждение в предыдущей версии этого README («комментарии и push публикует сам action через OIDC-токен GitHub App, агенту он не передаётся») было неполным — вот честный разбор:
 
@@ -369,7 +373,7 @@ Workflow реагирует только на новые комментарии:
 
 ### Локальные тесты
 
-20 сценариев прогоняются оффлайн: реальный `gate`-скрипт извлекается прямо из `opencode.yml` (не копия — тот же код, что уйдёт в workflow) и выполняется с подменённым `gh` (`fake_gh.py`), отвечающим по заранее заданным fixture-файлам. Проверено:
+21 сценарий прогоняется оффлайн: реальный `gate`-скрипт извлекается прямо из `opencode.yml` (не копия — тот же код, что уйдёт в workflow) и выполняется с подменённым `gh` (`fake_gh.py`), отвечающим по заранее заданным fixture-файлам. Проверено:
 
 | № | Сценарий | Ожидание |
 |---|---|---|
@@ -393,8 +397,9 @@ Workflow реагирует только на новые комментарии:
 | 18 | неизвестная версия имени при отмене до старта | `infra` |
 | 19 | `admitted`, попытка `completed/success`, `jobs: []` | `infra` |
 | 20 | re-run запуска, первая попытка которого отменена до старта | первая попытка считается |
+| 21 | обычное issue без `GH_ISSUES_TOKEN` | `infra`, предупреждение без бюджета PR |
 
-Прогон: `bash .github/workflows/testdata/run_tests.sh` из корня репозитория (требует `ruby` и `python3`, уже есть в системе; ничего не ставит и не трогает сеть). Результат на момент проверки: **20 пройдено, 0 провалено**. `testdata/fake_gh.py` и `testdata/run_tests.sh` — вспомогательные файлы, не часть production-workflow; `opencode.yml` их не запускает.
+Прогон: `bash .github/workflows/testdata/run_tests.sh` из корня репозитория (нужны `ruby`, `python3` и версия Node.js из mise; сетевые вызовы GitHub подменяются). Результат на момент проверки: **21 пройден, 0 провалено**. `testdata/fake_gh.py` и `testdata/run_tests.sh` — вспомогательные файлы, не часть production-workflow; `opencode.yml` их не запускает.
 
 ### План настоящей проверки в GitHub Actions
 
@@ -414,7 +419,7 @@ Workflow реагирует только на новые комментарии:
 
 Если в логах появилось `429 Policy budget exceeded`, месячный бюджет исчерпан: новый ключ не поможет, нужно дождаться первого числа или обратиться к куратору. `401` означает, что ключ истёк или отозван.
 
-Для стандартной авторизации установите GitHub App [opencode-agent](https://github.com/apps/opencode-agent) на репозиторий. Без него `id-token: write` не обменяется на токен приложения.
+Для авторизации `/oc` в этом репозитории используется `GH_ISSUES_TOKEN`.
 
 Подробности про пространство Hexlet Students, бюджет и ключ для Actions — в [справке Хекслета](https://help.hexlet.io/ai/opencode).
 

@@ -5,7 +5,7 @@
 # .github/workflows/opencode.yml (а не копию) и выполняет его с подменённым
 # `gh` (fake_gh.py), отвечающим по fixture-JSON. Не требует сети, токенов и
 # не вызывает модель. Запуск: `bash .github/workflows/testdata/run_tests.sh`
-# из корня репозитория. Требует ruby (для чтения YAML) и python3.
+# из корня репозитория. Требует ruby, python3 и mise (для Node.js).
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -20,7 +20,11 @@ ruby -ryaml -e '
   step = wf.fetch("jobs").fetch("opencode").fetch("steps").find { |s| s["id"] == "gate" }
   File.write(ARGV[1], step.fetch("run"))
   File.write(ARGV[2], admission.fetch("run"))
-' "$ROOT/.github/workflows/opencode.yml" "$TMP/gate.sh" "$TMP/admission.sh"
+  File.write(ARGV[3], wf.fetch("run-name"))
+  File.write(ARGV[4], wf.fetch("jobs").fetch("report").fetch("steps").first.fetch("run"))
+' "$ROOT/.github/workflows/opencode.yml" "$TMP/gate.sh" "$TMP/admission.sh" "$TMP/run-name.txt" "$TMP/report.sh"
+
+mise exec -- node "$SCRIPT_DIR/check-comment-admission.cjs" "$TMP/run-name.txt"
 
 mkdir -p "$TMP/bin"
 cat > "$TMP/bin/gh" <<EOF
@@ -43,7 +47,7 @@ run_case() {
     GITHUB_OUTPUT="$TMP/out" RUNNER_TEMP="$TMP" \
     GITHUB_RUN_ID="$run_id" GITHUB_RUN_ATTEMPT="$attempt" \
     GH_TOKEN=dummy REPO=owner/repo EVENT_NAME=issue_comment \
-    ISSUE_NUMBER=42 PR_NUMBER= ISSUE_IS_PR=true HAS_ISSUES_TOKEN="$has_token" \
+    ISSUE_NUMBER=42 PR_NUMBER= ISSUE_IS_PR="${9:-true}" HAS_ISSUES_TOKEN="$has_token" \
     bash "$TMP/gate.sh" > "$TMP/stdout" 2>&1 || true
 
   local allowed status attempt_out ok=1
@@ -308,6 +312,29 @@ fi
 
 ### 12. Отсутствие GH_ISSUES_TOKEN -> infra, модель не вызывается -------------
 run_case "нет GH_ISSUES_TOKEN -> infra" "$TMP/f-basic.json" 999 1 false false infra
+grep -q 'учитывается в бюджете' "$TMP/missing-token.md"
+run_case "обычное issue без GH_ISSUES_TOKEN -> infra" "$TMP/f-basic.json" 999 1 false false infra '' false
+if grep -q 'бюджет' "$TMP/missing-token.md"; then
+  echo "FAIL: обычное issue получило предупреждение о бюджете PR" >&2
+  exit 1
+fi
+grep -Fxq '<!-- opencode-agent-reply -->' "$TMP/missing-token.md"
+
+for is_pr in false true; do
+  for status in infra timeout agent_failed; do
+    PATH="$TMP/bin:$PATH" FIXTURE="$TMP/f-basic.json" RUNNER_TEMP="$TMP" \
+      NUMBER=42 IS_PR="$is_pr" STATUS="$status" HEAD_SHA='' ATTEMPT='' \
+      REPO=owner/repo RUN_URL=https://github.example/run/999 bash "$TMP/report.sh"
+    grep -Fxq '<!-- opencode-agent-reply -->' "$TMP/comment.md"
+    if [ "$is_pr" = true ]; then
+      grep -q 'учитывается в бюджете' "$TMP/comment.md"
+    elif grep -q 'бюджет' "$TMP/comment.md"; then
+      echo "FAIL: отчёт обычного issue содержит бюджет PR ($status)" >&2
+      exit 1
+    fi
+  done
+done
+echo "PASS: статусные комментарии помечены, сообщения о бюджете ограничены PR"
 
 echo
 echo "=== ИТОГО: $pass пройдено, $fail провалено ==="

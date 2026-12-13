@@ -8,10 +8,16 @@ run-name: &oc_run_name >-
     github.event.comment.id,
     (github.event.comment.user.type != 'Bot' &&
       contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association) &&
-      (startsWith(github.event.comment.body, '/oc') ||
-        startsWith(github.event.comment.body, '/opencode') ||
-        contains(github.event.comment.body, ' /oc') ||
-        contains(github.event.comment.body, ' /opencode'))) && 'admitted' || 'ignored') }}
+      !contains(github.event.comment.body, '<!-- opencode-agent-reply -->') &&
+      !contains(github.event.comment.body, format('[github run](/{0}/actions/runs/', github.repository)) &&
+      (startsWith(format('{0} ', github.event.comment.body), '/oc ') ||
+        startsWith(format('{0} ', github.event.comment.body), '/opencode ') ||
+        startsWith(github.event.comment.body, format('/oc{0}', fromJSON('"\t"'))) ||
+        startsWith(github.event.comment.body, format('/opencode{0}', fromJSON('"\t"'))) ||
+        startsWith(github.event.comment.body, format('/oc{0}', fromJSON('"\n"'))) ||
+        startsWith(github.event.comment.body, format('/opencode{0}', fromJSON('"\n"'))) ||
+        startsWith(github.event.comment.body, format('/oc{0}', fromJSON('"\r\n"'))) ||
+        startsWith(github.event.comment.body, format('/opencode{0}', fromJSON('"\r\n"'))))) && 'admitted' || 'ignored') }}
 
 on:
   issue_comment:
@@ -83,6 +89,7 @@ jobs:
     outputs:
       status: ${{ steps.status.outputs.status }}
       number: ${{ steps.gate.outputs.number }}
+      is_pr: ${{ steps.gate.outputs.is_pr }}
       head_sha: ${{ steps.gate.outputs.head_sha }}
       attempt: ${{ steps.gate.outputs.attempt }}
     steps:
@@ -142,6 +149,7 @@ jobs:
           fi
 
           echo "number=$NUMBER" >> "$GITHUB_OUTPUT"
+          echo "is_pr=$IS_PR" >> "$GITHUB_OUTPUT"
 
           # Проверяем авторизацию до вызова модели: шаг модели теперь
           # аутентифицируется только через GH_ISSUES_TOKEN (use_github_token:
@@ -160,12 +168,13 @@ jobs:
           if [ "$HAS_ISSUES_TOKEN" != "true" ]; then
             echo "::error::Секрет GH_ISSUES_TOKEN не задан. Модель не вызывается."
             {
+              echo '<!-- opencode-agent-reply -->'
               echo "### Токен для агента не настроен"
               echo
               echo "Секрет \`GH_ISSUES_TOKEN\` не задан, поэтому модель не запускалась."
-              echo "Эта попытка всё равно будет учтена в бюджете из трёх (см. README,"
-              echo "раздел «Модель угроз счётчика») — пожалуйста, не расходуйте оставшиеся"
-              echo "попытки, пока секрет не создан."
+              if [ "$IS_PR" = "true" ]; then
+                echo "Эта попытка учитывается в бюджете из трёх для PR."
+              fi
               echo
               echo "Чтобы это исправить один раз: создайте fine-grained PAT с правами"
               echo "\`Issues: Read and write\`, \`Pull requests: Read and write\`,"
@@ -359,17 +368,35 @@ jobs:
         if: always()
         run: echo "epoch=$(date +%s)" >> "$GITHUB_OUTPUT"
 
+      # Закреплённая версия добавляет штатный футер [github run] к ответам
+      # и ошибкам до публикации. Допуск комментария распознаёт этот футер.
+      - name: Установить OpenCode 1.19.6
+        if: steps.gate.outputs.allowed == 'true'
+        run: |
+          set -euo pipefail
+          bin_dir="$RUNNER_TEMP/opencode-bin"
+          mkdir -p "$bin_dir"
+          curl --fail --silent --show-error --location \
+            https://github.com/anomalyco/opencode/releases/download/v1.19.6/opencode-linux-x64.tar.gz \
+            --output "$bin_dir/opencode.tar.gz"
+          printf '%s  %s\n' 47734e08968b30cc22a0bffb6d9feeed76ad4aa743213a12122040392d09a057 "$bin_dir/opencode.tar.gz" |
+            sha256sum --check
+          tar -xzf "$bin_dir/opencode.tar.gz" -C "$bin_dir" opencode
+          echo "$bin_dir" >> "$GITHUB_PATH"
+
       - name: Запустить OpenCode
         id: model
         if: steps.gate.outputs.allowed == 'true'
         continue-on-error: true
         timeout-minutes: 25
-        uses: anomalyco/opencode/github@latest
+        run: opencode github run
         env:
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+          MODEL: opencode/deepseek-v4.1-flash
+          USE_GITHUB_TOKEN: "true"
+          SHARE: "false"
           # Единственный токен для GitHub-операций этого шага: и для
-          # собственной авторизации action'а (push, PR, комментарии — через
-          # use_github_token: "true" ниже), и для gh-команд самого агента
+          # CLI OpenCode (push, PR, комментарии), и для gh-команд агента
           # (to-spec, to-tickets). Это НЕ secrets.GITHUB_TOKEN: даже имея
           # только actions: read (как у job'а целиком — см. permissions),
           # агент мог бы прочитать историю opencode.yml, на которой теперь
@@ -383,8 +410,8 @@ jobs:
           # шага раньше, если нет (см. «Проверить лимит попыток»), поэтому
           # здесь он гарантированно не пуст.
           #
-          # action читает именно GITHUB_TOKEN (не GH_TOKEN) при
-          # use_github_token: "true"; gh CLI внутри агента признаёт оба имени
+          # CLI OpenCode читает именно GITHUB_TOKEN при
+          # USE_GITHUB_TOKEN: "true"; gh CLI внутри агента признаёт оба имени
           # и предпочитает GH_TOKEN — ставим оба на одно и то же значение.
           GITHUB_TOKEN: ${{ secrets.GH_ISSUES_TOKEN }}
           GH_TOKEN: ${{ secrets.GH_ISSUES_TOKEN }}
@@ -403,16 +430,6 @@ jobs:
               "gh secret *":"deny","gh variable *":"deny"
             }}
           OPENCODE_DISABLE_AUTOUPDATE: "true"
-        with:
-          # Дешёвая модель для автоматических проверок, рекомендована Хекслетом.
-          # Для максимального качества можно заменить на opencode/gpt-5.3-codex.
-          model: opencode/deepseek-v4.1-flash
-          # "true": action использует GITHUB_TOKEN напрямую и не запрашивает
-          # OIDC-токен GitHub App. У job'а намеренно нет id-token: write (см.
-          # комментарий у permissions), поэтому "false" здесь бы просто упал
-          # с ошибкой обмена токена — это не вопрос предпочтения.
-          use_github_token: "true"
-          share: "false"
 
       - name: Определить статус вызова
         id: status
@@ -455,7 +472,6 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
-      contents: read
       issues: write
       pull-requests: read
     steps:
@@ -464,6 +480,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           NUMBER: ${{ needs.opencode.outputs.number }}
+          IS_PR: ${{ needs.opencode.outputs.is_pr }}
           STATUS: ${{ needs.opencode.outputs.status }}
           HEAD_SHA: ${{ needs.opencode.outputs.head_sha }}
           ATTEMPT: ${{ needs.opencode.outputs.attempt }}
@@ -478,7 +495,7 @@ jobs:
 
           status="${STATUS:-infra}"
 
-          if [ -z "${HEAD_SHA}" ] || [ "${HEAD_SHA}" = "unknown" ]; then
+          if [ "$IS_PR" = "true" ] && { [ -z "$HEAD_SHA" ] || [ "$HEAD_SHA" = "unknown" ]; }; then
             HEAD_SHA=$(gh api "repos/${REPO}/pulls/${NUMBER}" --jq '.head.sha // ""' 2>/dev/null || true)
           fi
 
@@ -489,15 +506,15 @@ jobs:
               ;;
             timeout)
               title="Вызов модели остановлен по тайм-ауту"
-              body="Модель работала дольше допустимого и была остановлена. Попытка учтена в лимите."
+              body="Модель работала дольше допустимого и была остановлена."
               ;;
             infra)
               title="Вызов модели не запущен из-за ошибки инфраструктуры"
-              body="Модель не вызывалась (не настроен секрет GH_ISSUES_TOKEN или не удалось надёжно посчитать бюджет попыток по истории запусков). Этот запуск всё равно будет учтён в бюджете из трёх при следующем подсчёте — см. README, раздел «Лимит вызовов модели»."
+              body="Вызов остановлен до запуска модели. Проверьте, настроен ли GH_ISSUES_TOKEN, и посмотрите причину в логах."
               ;;
             agent_failed)
               title="Вызов модели завершился ошибкой"
-              body="Агент не завершил работу. Попытка учтена в лимите."
+              body="Агент не завершил работу."
               ;;
             *)
               title="Статус вызова /oc"
@@ -506,9 +523,13 @@ jobs:
           esac
 
           {
+            echo '<!-- opencode-agent-reply -->'
             echo "### ${title}"
             echo
             echo "${body}"
+            if [ "$IS_PR" = "true" ] && [ "$status" != "limit_exhausted" ]; then
+              echo "Эта попытка учитывается в бюджете из трёх для PR."
+            fi
             echo
             if [ -n "${HEAD_SHA}" ]; then
               echo "- Head SHA: \`${HEAD_SHA}\`"
