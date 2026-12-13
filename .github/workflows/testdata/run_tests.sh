@@ -19,7 +19,8 @@ ruby -ryaml -e '
   abort "run-name and admission must reuse the same expression" unless wf.fetch("run-name") == admission.fetch("env").fetch("RUN_NAME")
   step = wf.fetch("jobs").fetch("opencode").fetch("steps").find { |s| s["id"] == "gate" }
   File.write(ARGV[1], step.fetch("run"))
-' "$ROOT/.github/workflows/opencode.yml" "$TMP/gate.sh"
+  File.write(ARGV[2], admission.fetch("run"))
+' "$ROOT/.github/workflows/opencode.yml" "$TMP/gate.sh" "$TMP/admission.sh"
 
 mkdir -p "$TMP/bin"
 cat > "$TMP/bin/gh" <<EOF
@@ -66,6 +67,23 @@ run_case() {
     fail=$((fail + 1))
   fi
 }
+
+# Проверяем сам Bash задания admission, включая обработку незнакомого имени.
+for expected in admitted ignored; do
+  : > "$TMP/admission-out"
+  RUN_NAME="oc:v1 #42 comment:420 $expected" GITHUB_OUTPUT="$TMP/admission-out" bash "$TMP/admission.sh"
+  case "$expected" in
+    admitted) test "$(cat "$TMP/admission-out")" = "admitted=true" ;;
+    ignored) test "$(cat "$TMP/admission-out")" = "admitted=false" ;;
+  esac
+done
+: > "$TMP/admission-out"
+if RUN_NAME="oc #42" GITHUB_OUTPUT="$TMP/admission-out" bash "$TMP/admission.sh" > "$TMP/admission-error"; then
+  echo "FAIL: неизвестное имя не должно разрешать допуск" >&2
+  exit 1
+fi
+test ! -s "$TMP/admission-out"
+echo "PASS: скрипт admission различает допуск, пропуск и неизвестное имя"
 
 ### 1. Три успешных попытки подряд, затем лимит -------------------------------
 cat > "$TMP/f-basic.json" <<'JSON'

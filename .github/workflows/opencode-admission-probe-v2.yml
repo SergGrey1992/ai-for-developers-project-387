@@ -15,7 +15,7 @@ on:
     types: [created]
 
 concurrency:
-  group: opencode-admission-probe-${{ github.event.pull_request.number || github.run_id }}
+  group: opencode-admission-probe-v2-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: false
   queue: max
 
@@ -37,8 +37,8 @@ jobs:
           RUN_NAME: *oc_run_name
         run: |
           case "$RUN_NAME" in
-            'oc:v1 #'* 'admitted') echo "admitted=true" >> "$GITHUB_OUTPUT" ;;
-            'oc:v1 #'* 'ignored') echo "admitted=false" >> "$GITHUB_OUTPUT" ;;
+            'oc:v1 #'*' admitted') echo "admitted=true" >> "$GITHUB_OUTPUT" ;;
+            'oc:v1 #'*' ignored') echo "admitted=false" >> "$GITHUB_OUTPUT" ;;
             'oc #11') echo "admitted=false" >> "$GITHUB_OUTPUT" ;;
             *) echo "::error::Неизвестный формат имени запуска."; exit 1 ;;
           esac
@@ -109,7 +109,7 @@ jobs:
 
           CURRENT_RUN_ID="$GITHUB_RUN_ID"
           CURRENT_ATTEMPT="$GITHUB_RUN_ATTEMPT"
-          RUNS_API="repos/${REPO}/actions/workflows/opencode-admission-probe.yml/runs"
+          RUNS_API="repos/${REPO}/actions/workflows/opencode-admission-probe-v2.yml/runs"
           RUN_NAME_PATTERN='^oc:v1 #([1-9][0-9]*) comment:[1-9][0-9]* (admitted|ignored)$'
           LEGACY_NAME_PATTERN='^oc #([1-9][0-9]*)$'
 

@@ -45,8 +45,8 @@ jobs:
           RUN_NAME: *oc_run_name
         run: |
           case "$RUN_NAME" in
-            'oc:v1 #'* 'admitted') echo "admitted=true" >> "$GITHUB_OUTPUT" ;;
-            'oc:v1 #'* 'ignored') echo "admitted=false" >> "$GITHUB_OUTPUT" ;;
+            'oc:v1 #'*' admitted') echo "admitted=true" >> "$GITHUB_OUTPUT" ;;
+            'oc:v1 #'*' ignored') echo "admitted=false" >> "$GITHUB_OUTPUT" ;;
             *) echo "::error::Неизвестный формат имени запуска."; exit 1 ;;
           esac
 
