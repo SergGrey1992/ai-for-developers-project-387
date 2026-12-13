@@ -1,12 +1,17 @@
 name: opencode
 
-# Вычисляется GitHub'ом ДО старта job'а, только из статического контекста
-# события (github, inputs, vars — см. "Context availability" в документации
-# GitHub Actions), поэтому одинаков для всех попыток (run_attempt) одного и
-# того же запуска и не зависит от решений, принятых внутри job'а. На этом
-# держится подсчёт бюджета: по этой метке будущие запуски находят в истории
-# все попытки, относящиеся к этому issue/PR.
-run-name: "oc #${{ github.event.pull_request.number || github.event.issue.number }}"
+# GitHub вычисляет имя из исходного события до постановки задания в очередь.
+# Этот же YAML-узел используется при допуске opencode.
+run-name: &oc_run_name >-
+  ${{ format('oc:v1 #{0} comment:{1} {2}',
+    github.event.pull_request.number || github.event.issue.number,
+    github.event.comment.id,
+    (github.event.comment.user.type != 'Bot' &&
+      contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association) &&
+      (startsWith(github.event.comment.body, '/oc') ||
+        startsWith(github.event.comment.body, '/opencode') ||
+        contains(github.event.comment.body, ' /oc') ||
+        contains(github.event.comment.body, ' /opencode'))) && 'admitted' || 'ignored') }}
 
 on:
   issue_comment:
@@ -30,17 +35,26 @@ concurrency:
   queue: max
 
 jobs:
+  admission:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      admitted: ${{ steps.classify.outputs.admitted }}
+    steps:
+      - id: classify
+        env:
+          RUN_NAME: *oc_run_name
+        run: |
+          case "$RUN_NAME" in
+            'oc:v1 #'* 'admitted') echo "admitted=true" >> "$GITHUB_OUTPUT" ;;
+            'oc:v1 #'* 'ignored') echo "admitted=false" >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error::Неизвестный формат имени запуска."; exit 1 ;;
+          esac
+
   opencode:
-    # Только /oc или /opencode, только от доверенного участника и только не от бота.
-    if: >
-      github.event.comment.user.type != 'Bot' &&
-      contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association) &&
-      (
-        startsWith(github.event.comment.body, '/oc') ||
-        startsWith(github.event.comment.body, '/opencode') ||
-        contains(github.event.comment.body, ' /oc') ||
-        contains(github.event.comment.body, ' /opencode')
-      )
+    needs: admission
+    if: needs.admission.outputs.admitted == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 40
     permissions:
@@ -176,117 +190,110 @@ jobs:
 
           echo "Pull request #${NUMBER}: проверяю лимит попыток."
 
-          head_sha=""
+          PR_API="repos/${REPO}/pulls/${NUMBER}"
+          pr_metadata=""
           for _ in 1 2 3; do
-            head_sha=$(gh api "repos/${REPO}/pulls/${NUMBER}" --jq '.head.sha // ""' 2>/dev/null || true)
-            if [ -n "$head_sha" ]; then
+            pr_metadata=$(gh api "$PR_API" --jq '[.head.sha, .created_at] | @tsv' 2>/dev/null || true)
+            if [ -n "$pr_metadata" ]; then
               break
             fi
             sleep 2
           done
+          IFS=$'\t' read -r head_sha pr_created_at <<<"$pr_metadata"
           echo "head_sha=${head_sha}" >> "$GITHUB_OUTPUT"
-          if [ -z "$head_sha" ]; then
-            echo "::warning::Не удалось определить head SHA PR #${NUMBER}; статус будет опубликован без SHA."
+          if [ -z "$pr_created_at" ]; then
+            echo "::error::Не удалось установить дату создания PR #${NUMBER}."
+            echo "allowed=false" >> "$GITHUB_OUTPUT"
+            echo "status=infra" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
 
-          # Бюджет считается по истории ЭТОГО ЖЕ workflow, а не отдельной
-          # записью: run-name "oc #<N>" вычисляется GitHub'ом ещё до старта
-          # job'а (см. комментарий у run-name), поэтому им помечен КАЖДЫЙ
-          # запуск opencode.yml для этого issue/PR, включая сами нерелевантные
-          # комментарии (их job "opencode" будет conclusion=skipped — не
-          # считаются). Источник подсчёта — сама история запусков GitHub
-          # Actions: токен без actions: write не может её ни создать задним
-          # числом, ни удалить, ни переписать.
-          #
-          # Каждая попытка (run_attempt) проверяется ОТДЕЛЬНО через
-          # GET .../runs/{run_id}/attempts/{attempt}/jobs — результат job'а
-          # "opencode" именно в ЭТОЙ попытке, а не последний статус run'а,
-          # умноженный на число попыток: исторически разные попытки одного и
-          # того же run_id теоретически могут завершиться по-разному (хотя
-          # bot/trust/command-условие статично и не должно меняться between
-          # re-run), и мы не полагаемся на это предположение.
-          TAG="oc #${NUMBER}"
-          CURRENT_RUN_ID="${GITHUB_RUN_ID}"
-          CURRENT_ATTEMPT="${GITHUB_RUN_ATTEMPT}"
+          CURRENT_RUN_ID="$GITHUB_RUN_ID"
+          CURRENT_ATTEMPT="$GITHUB_RUN_ATTEMPT"
+          RUNS_API="repos/${REPO}/actions/workflows/opencode.yml/runs"
+          RUN_NAME_PATTERN='^oc:v1 #([1-9][0-9]*) comment:[1-9][0-9]* (admitted|ignored)$'
+          LEGACY_NAME_PATTERN='^oc #([1-9][0-9]*)$'
+
+          # Пустой список jobs не доказывает пропуск. Для комментария с
+          # признаком admitted подтверждаем отмену по конкретной попытке.
+          attempt_completed() {
+            local endpoint="$1" job_state
+            job_state=$(gh api "${endpoint}/jobs" |
+              jq -er '.jobs | map(select(.name == "opencode")) |
+                if length == 0 then "missing"
+                elif length == 1 then [.[0].status, .[0].conclusion] | join("/")
+                else error("duplicate opencode jobs") end') || return 1
+
+            case "$job_state" in
+              completed/success|completed/failure|completed/cancelled|completed/timed_out|completed/action_required|completed/neutral|completed/stale)
+                return 0
+                ;;
+              missing)
+                local attempt_state
+                attempt_state=$(gh api "$endpoint" --jq '[.status, .conclusion] | join("/")') || return 1
+                [ "$attempt_state" = "completed/cancelled" ]
+                ;;
+              *) return 1 ;;
+            esac
+          }
 
           count_admitted() {
-            local page=1 total=0 response returned run_json run_id run_attempt \
-              run_title max_attempt attempt job_json job_status job_conclusion
-
+            local page=1 total=0 seen_current=false runs returned run run_title run_created_at
+            local run_id max_attempt attempt
             while :; do
-              if ! response=$(gh api "repos/${REPO}/actions/workflows/opencode.yml/runs?per_page=100&page=${page}" 2>&1); then
-                echo "::error::Не удалось получить список запусков opencode.yml (страница ${page}): ${response}" >&2
-                return 1
-              fi
+              runs=$(gh api "${RUNS_API}?per_page=100&page=${page}" |
+                jq -cer '.workflow_runs | if type == "array" then . else error("invalid run list") end') || return 1
+              returned=$(jq 'length' <<<"$runs") || return 1
 
-              returned=$(jq '.workflow_runs | length' <<<"$response" 2>/dev/null) || {
-                echo "::error::Некорректный ответ API при списке запусков opencode.yml." >&2
-                return 1
-              }
-
-              while IFS= read -r run_json; do
-                [ -z "$run_json" ] && continue
-
-                run_title=$(jq -r '.display_title // ""' <<<"$run_json")
-                if [ "$run_title" != "$TAG" ]; then
-                  continue
+              while IFS= read -r run; do
+                run_title=$(jq -r '.display_title // ""' <<<"$run") || return 1
+                if [[ "$run_title" =~ $RUN_NAME_PATTERN ]]; then
+                  [ "${BASH_REMATCH[1]}" = "$NUMBER" ] || continue
+                  [ "${BASH_REMATCH[2]}" = "admitted" ] || continue
+                elif [[ "$run_title" =~ $LEGACY_NAME_PATTERN ]]; then
+                  [ "${BASH_REMATCH[1]}" = "$NUMBER" ] || continue
+                  echo "::error::У старого запуска для PR #${NUMBER} нет признака допуска." >&2
+                  return 1
+                else
+                  # Без номера в имени старый комментарий нельзя надёжно
+                  # привязать к PR. Исключаем лишь историю до создания PR.
+                  run_created_at=$(jq -r '.created_at // ""' <<<"$run") || return 1
+                  if [[ -n "$run_created_at" && "$run_created_at" < "$pr_created_at" ]]; then
+                    continue
+                  fi
+                  echo "::error::Запуск с неизвестным форматом мог относиться к PR #${NUMBER}." >&2
+                  return 1
                 fi
 
-                run_id=$(jq -r '.id' <<<"$run_json")
-                run_attempt=$(jq -r '.run_attempt // 1' <<<"$run_json")
-
-                max_attempt="$run_attempt"
+                run_id=$(jq -er '.id' <<<"$run") || return 1
+                max_attempt=$(jq -er '.run_attempt' <<<"$run") || return 1
+                [[ "$run_id" =~ ^[1-9][0-9]*$ && "$max_attempt" =~ ^[1-9][0-9]*$ ]] || return 1
                 if [ "$run_id" = "$CURRENT_RUN_ID" ]; then
-                  # Текущий запуск: он сам ещё выполняется, его собственная
-                  # попытка в счёт не идёт — учитываем только его ПРОШЛЫЕ
-                  # попытки (если это re-run), если они есть.
+                  seen_current=true
                   max_attempt=$((CURRENT_ATTEMPT - 1))
                 fi
 
-                attempt=1
-                while [ "$attempt" -le "$max_attempt" ]; do
-                  if ! job_json=$(gh api "repos/${REPO}/actions/runs/${run_id}/attempts/${attempt}/jobs" 2>&1); then
-                    echo "::error::Не удалось получить job'ы запуска ${run_id}, попытка ${attempt}: ${job_json}" >&2
+                for ((attempt = 1; attempt <= max_attempt; attempt++)); do
+                  if ! attempt_completed "repos/${REPO}/actions/runs/${run_id}/attempts/${attempt}"; then
+                    echo "::error::Недостаточно данных о допущенном запуске ${run_id}, попытка ${attempt}." >&2
                     return 1
                   fi
-
-                  job_status=$(jq -r '[.jobs[] | select(.name=="opencode")][0].status // ""' <<<"$job_json" 2>/dev/null)
-                  job_conclusion=$(jq -r '[.jobs[] | select(.name=="opencode")][0].conclusion // ""' <<<"$job_json" 2>/dev/null)
-
-                  if [ -z "$job_status" ]; then
-                    echo "::error::В запуске ${run_id} (попытка ${attempt}) не найден job 'opencode' — не могу надёжно посчитать бюджет." >&2
-                    return 1
-                  fi
-
-                  if [ "$job_status" != "completed" ]; then
-                    echo "::error::Запуск ${run_id} (попытка ${attempt}) ещё не завершён (status=${job_status}) — не могу надёжно посчитать бюджет." >&2
-                    return 1
-                  fi
-
-                  if [ "$job_conclusion" != "skipped" ]; then
-                    total=$((total + 1))
-                    if [ "$total" -ge 3 ]; then
-                      # Дальше можно не сканировать: решение "лимит исчерпан"
-                      # уже не изменится при любом дальнейшем росте total.
-                      echo "$total"
-                      return 0
-                    fi
-                  fi
-
-                  attempt=$((attempt + 1))
+                  total=$((total + 1))
                 done
-              done < <(jq -c '.workflow_runs[]' <<<"$response" 2>/dev/null)
+              done < <(jq -c '.[]' <<<"$runs")
 
-              if [ "$returned" -lt 100 ]; then
-                break
-              fi
+              [ "$returned" -ge 100 ] || break
               page=$((page + 1))
               if [ "$page" -gt 50 ]; then
-                echo "::error::Слишком много страниц истории opencode.yml — не могу надёжно посчитать бюджет." >&2
+                echo "::error::Не удалось проверить все страницы истории OpenCode." >&2
                 return 1
               fi
             done
 
+            if [ "$CURRENT_ATTEMPT" -gt 1 ] && [ "$seen_current" != "true" ]; then
+              echo "::error::История повторного запуска ${CURRENT_RUN_ID} недоступна." >&2
+              return 1
+            fi
             echo "$total"
           }
 

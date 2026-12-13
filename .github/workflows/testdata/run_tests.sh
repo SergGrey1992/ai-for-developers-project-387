@@ -14,7 +14,9 @@ TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
 ruby -ryaml -e '
-  wf = YAML.load_file(ARGV[0])
+  wf = YAML.respond_to?(:unsafe_load_file) ? YAML.unsafe_load_file(ARGV[0]) : YAML.load_file(ARGV[0])
+  admission = wf.fetch("jobs").fetch("admission").fetch("steps").first
+  abort "run-name and admission must reuse the same expression" unless wf.fetch("run-name") == admission.fetch("env").fetch("RUN_NAME")
   step = wf.fetch("jobs").fetch("opencode").fetch("steps").find { |s| s["id"] == "gate" }
   File.write(ARGV[1], step.fetch("run"))
 ' "$ROOT/.github/workflows/opencode.yml" "$TMP/gate.sh"
@@ -50,16 +52,14 @@ run_case() {
 
   [ "$allowed" = "$expect_allowed" ] || ok=0
   [ "$status" = "$expect_status" ] || ok=0
-  if [ -n "$expect_attempt" ] && [ "$attempt_out" != "$expect_attempt" ]; then
-    ok=0
-  fi
+  [ "$attempt_out" = "$expect_attempt" ] || ok=0
 
   if [ "$ok" = "1" ]; then
     echo "PASS: $label (allowed=$allowed status=$status attempt=$attempt_out)"
     pass=$((pass + 1))
   else
     echo "FAIL: $label"
-    echo "  expected allowed=$expect_allowed status=$expect_status attempt=${expect_attempt:-<any>}"
+    echo "  expected allowed=$expect_allowed status=$expect_status attempt=${expect_attempt:-<empty>}"
     echo "  got      allowed=$allowed status=$status attempt=$attempt_out"
     echo "  --- stdout ---"
     sed 's/^/  /' "$TMP/stdout"
@@ -71,8 +71,8 @@ run_case() {
 cat > "$TMP/f-basic.json" <<'JSON'
 {
   "runs": [
-    {"id": 1, "run_attempt": 1, "display_title": "oc #42", "attempts": [{"status":"completed","conclusion":"success"}]},
-    {"id": 2, "run_attempt": 1, "display_title": "oc #42", "attempts": [{"status":"completed","conclusion":"success"}]}
+    {"id": 1, "run_attempt": 1, "display_title": "oc:v1 #42 comment:420 admitted", "attempts": [{"status":"completed","conclusion":"success"}]},
+    {"id": 2, "run_attempt": 1, "display_title": "oc:v1 #42 comment:420 admitted", "attempts": [{"status":"completed","conclusion":"success"}]}
   ]
 }
 JSON
@@ -81,20 +81,20 @@ run_case "2 прошлых успешных попытки -> разрешена
 cat > "$TMP/f-three.json" <<'JSON'
 {
   "runs": [
-    {"id": 1, "run_attempt": 1, "display_title": "oc #42", "attempts": [{"status":"completed","conclusion":"success"}]},
-    {"id": 2, "run_attempt": 1, "display_title": "oc #42", "attempts": [{"status":"completed","conclusion":"success"}]},
-    {"id": 3, "run_attempt": 1, "display_title": "oc #42", "attempts": [{"status":"completed","conclusion":"success"}]}
+    {"id": 1, "run_attempt": 1, "display_title": "oc:v1 #42 comment:420 admitted", "attempts": [{"status":"completed","conclusion":"success"}]},
+    {"id": 2, "run_attempt": 1, "display_title": "oc:v1 #42 comment:420 admitted", "attempts": [{"status":"completed","conclusion":"success"}]},
+    {"id": 3, "run_attempt": 1, "display_title": "oc:v1 #42 comment:420 admitted", "attempts": [{"status":"completed","conclusion":"success"}]}
   ]
 }
 JSON
-run_case "3 прошлых попытки -> 4-я лимит исчерпан" "$TMP/f-three.json" 999 1 true false limit_exhausted
+run_case "3 прошлых попытки -> 4-я лимит исчерпан" "$TMP/f-three.json" 999 1 true false limit_exhausted 3
 
 ### 2. Не умножаем на run_attempt: разные попытки одного run по-разному --------
 cat > "$TMP/f-mixed-attempts.json" <<'JSON'
 {
   "runs": [
     {
-      "id": 5, "run_attempt": 3, "display_title": "oc #42",
+      "id": 5, "run_attempt": 3, "display_title": "oc:v1 #42 comment:420 admitted",
       "attempts": [
         {"status":"completed","conclusion":"cancelled"},
         {"status":"completed","conclusion":"success"},
@@ -104,13 +104,13 @@ cat > "$TMP/f-mixed-attempts.json" <<'JSON'
   ]
 }
 JSON
-run_case "3 попытки одного run, ни одна не skipped -> лимит исчерпан" "$TMP/f-mixed-attempts.json" 999 1 true false limit_exhausted
+run_case "3 попытки одного run, ни одна не skipped -> лимит исчерпан" "$TMP/f-mixed-attempts.json" 999 1 true false limit_exhausted 3
 
 cat > "$TMP/f-skipped-attempt.json" <<'JSON'
 {
   "runs": [
     {
-      "id": 6, "run_attempt": 2, "display_title": "oc #42",
+      "id": 6, "run_attempt": 2, "display_title": "oc:v1 #42 comment:420 admitted",
       "attempts": [
         {"status":"completed","conclusion":"skipped"},
         {"status":"completed","conclusion":"success"}
@@ -119,23 +119,72 @@ cat > "$TMP/f-skipped-attempt.json" <<'JSON'
   ]
 }
 JSON
-run_case "run_attempt=2, но 1 попытка skipped -> считаем 1, не 2" "$TMP/f-skipped-attempt.json" 999 1 true true allowed 2
+run_case "admitted с пропущенным job -> противоречивые данные, infra" "$TMP/f-skipped-attempt.json" 999 1 true false infra
 
-### 3. Отмена в очереди (job conclusion=cancelled, 0 шагов) засчитывается ------
+### 3. Отмена с записью job и без неё -----------------------------------------
 cat > "$TMP/f-cancel-queued.json" <<'JSON'
 {
   "runs": [
-    {"id": 7, "run_attempt": 1, "display_title": "oc #42", "attempts": [{"status":"completed","conclusion":"cancelled"}]}
+    {"id": 7, "run_attempt": 1, "display_title": "oc:v1 #42 comment:420 admitted", "attempts": [{"status":"completed","conclusion":"cancelled"}]}
   ]
 }
 JSON
-run_case "отменённый в очереди run считается" "$TMP/f-cancel-queued.json" 999 1 true true allowed 2
+run_case "отменённый run с job opencode считается" "$TMP/f-cancel-queued.json" 999 1 true true allowed 2
+
+# Форма ответа 387/actions/runs/49130355423/attempts/1/jobs.
+cat > "$TMP/f-cancel-queued-no-jobs.json" <<'JSON'
+{
+  "runs": [
+    {
+      "id": 49130355423,
+      "run_attempt": 1,
+      "display_title": "oc:v1 #42 comment:4904897192 admitted",
+      "event": "pull_request_review_comment",
+      "status": "completed",
+      "conclusion": "cancelled",
+      "attempts": [
+        {"status": "completed", "conclusion": "cancelled",
+         "jobs_response": {"total_count": 0, "jobs": []}}
+      ]
+    }
+  ]
+}
+JSON
+run_case "admitted, completed/cancelled без jobs -> учитывается одна попытка" "$TMP/f-cancel-queued-no-jobs.json" 999 1 true true allowed 2
+
+sed 's/ admitted"/ ignored"/' "$TMP/f-cancel-queued-no-jobs.json" > "$TMP/f-cancel-ignored.json"
+run_case "ignored, completed/cancelled без jobs -> не учитывается" "$TMP/f-cancel-ignored.json" 999 1 true true allowed 1
+
+sed 's/oc:v1 #42 comment:4904897192 admitted/oc #42/' "$TMP/f-cancel-queued-no-jobs.json" > "$TMP/f-cancel-legacy.json"
+run_case "старая запись без подтверждения допуска -> infra" "$TMP/f-cancel-legacy.json" 999 1 true false infra
+
+sed 's/oc:v1 #42 comment:4904897192 admitted/oc:v2 #42 comment:4904897192 admitted/' "$TMP/f-cancel-queued-no-jobs.json" > "$TMP/f-cancel-unknown.json"
+run_case "неизвестная версия признака допуска -> infra" "$TMP/f-cancel-unknown.json" 999 1 true false infra
+
+sed 's/"conclusion": "cancelled",$/"conclusion": "success",/' "$TMP/f-cancel-queued-no-jobs.json" > "$TMP/f-empty-jobs-success.json"
+run_case "пустой jobs при completed/success -> infra" "$TMP/f-empty-jobs-success.json" 999 1 true false infra
+
+cat > "$TMP/f-cancel-rerun.json" <<'JSON'
+{
+  "runs": [
+    {
+      "id": 999, "run_attempt": 2, "display_title": "oc:v1 #42 comment:420 admitted",
+      "status": "in_progress", "conclusion": null,
+      "attempts": [
+        {"status": "completed", "conclusion": "cancelled",
+         "jobs_response": {"total_count": 0, "jobs": []}}
+      ]
+    }
+  ]
+}
+JSON
+run_case "re-run учитывает прошлую отмену того же запуска без jobs" "$TMP/f-cancel-rerun.json" 999 2 true true allowed 2
 
 ### 4. Незавершённый (ещё выполняющийся) чужой run -> infra --------------------
 cat > "$TMP/f-unfinished.json" <<'JSON'
 {
   "runs": [
-    {"id": 8, "run_attempt": 1, "display_title": "oc #42", "attempts": [{"status":"in_progress","conclusion":null}]}
+    {"id": 8, "run_attempt": 1, "display_title": "oc:v1 #42 comment:420 admitted", "attempts": [{"status":"in_progress","conclusion":null}]}
   ]
 }
 JSON
@@ -151,7 +200,7 @@ run_case "API недоступен (список запусков) -> infra" "$T
 cat > "$TMP/f-jobs-api-down.json" <<'JSON'
 {
   "runs": [
-    {"id": 9, "run_attempt": 1, "display_title": "oc #42", "attempts": [{"status":"completed","conclusion":"success"}]}
+    {"id": 9, "run_attempt": 1, "display_title": "oc:v1 #42 comment:420 admitted", "attempts": [{"status":"completed","conclusion":"success"}]}
   ],
   "jobs_api_down_for": [9]
 }
@@ -163,13 +212,13 @@ cat > "$TMP/f-self-rerun.json" <<'JSON'
 {
   "runs": [
     {
-      "id": 999, "run_attempt": 2, "display_title": "oc #42",
+      "id": 999, "run_attempt": 2, "display_title": "oc:v1 #42 comment:420 admitted",
       "attempts": [
         {"status":"completed","conclusion":"failure"},
         {"status":"queued","conclusion":null}
       ]
     },
-    {"id": 10, "run_attempt": 1, "display_title": "oc #42", "attempts": [{"status":"completed","conclusion":"success"}]}
+    {"id": 10, "run_attempt": 1, "display_title": "oc:v1 #42 comment:420 admitted", "attempts": [{"status":"completed","conclusion":"success"}]}
   ]
 }
 JSON
@@ -180,7 +229,7 @@ cat > "$TMP/f-rerun-failed.json" <<'JSON'
 {
   "runs": [
     {
-      "id": 999, "run_attempt": 3, "display_title": "oc #42",
+      "id": 999, "run_attempt": 3, "display_title": "oc:v1 #42 comment:420 admitted",
       "attempts": [
         {"status":"completed","conclusion":"failure"},
         {"status":"completed","conclusion":"timed_out"}
@@ -195,9 +244,9 @@ run_case "Re-run failed jobs дважды -> 3-я попытка видит 2 п
 cat > "$TMP/f-other-pr.json" <<'JSON'
 {
   "runs": [
-    {"id": 1, "run_attempt": 1, "display_title": "oc #42", "attempts": [{"status":"completed","conclusion":"success"}]},
-    {"id": 2, "run_attempt": 1, "display_title": "oc #42", "attempts": [{"status":"completed","conclusion":"success"}]},
-    {"id": 3, "run_attempt": 5, "display_title": "oc #99", "attempts": [
+    {"id": 1, "run_attempt": 1, "display_title": "oc:v1 #42 comment:420 admitted", "attempts": [{"status":"completed","conclusion":"success"}]},
+    {"id": 2, "run_attempt": 1, "display_title": "oc:v1 #42 comment:420 admitted", "attempts": [{"status":"completed","conclusion":"success"}]},
+    {"id": 3, "run_attempt": 5, "display_title": "oc:v1 #99 comment:990 admitted", "attempts": [
       {"status":"completed","conclusion":"success"},
       {"status":"completed","conclusion":"success"},
       {"status":"completed","conclusion":"success"},
@@ -213,10 +262,10 @@ run_case "runs другого PR (#99) не учитываются для #42" "
 cat > "$TMP/f-noise.json" <<'JSON'
 {
   "runs": [
-    {"id": 1, "run_attempt": 1, "display_title": "oc #42", "attempts": [{"status":"completed","conclusion":"skipped"}]},
-    {"id": 2, "run_attempt": 1, "display_title": "oc #42", "attempts": [{"status":"completed","conclusion":"skipped"}]},
-    {"id": 3, "run_attempt": 1, "display_title": "oc #42", "attempts": [{"status":"completed","conclusion":"skipped"}]},
-    {"id": 4, "run_attempt": 1, "display_title": "oc #42", "attempts": [{"status":"completed","conclusion":"success"}]}
+    {"id": 1, "run_attempt": 1, "display_title": "oc:v1 #42 comment:420 ignored", "attempts": [{"status":"completed","conclusion":"skipped"}]},
+    {"id": 2, "run_attempt": 1, "display_title": "oc:v1 #42 comment:420 ignored", "attempts": [{"status":"completed","conclusion":"skipped"}]},
+    {"id": 3, "run_attempt": 1, "display_title": "oc:v1 #42 comment:420 ignored", "attempts": [{"status":"completed","conclusion":"skipped"}]},
+    {"id": 4, "run_attempt": 1, "display_title": "oc:v1 #42 comment:420 admitted", "attempts": [{"status":"completed","conclusion":"success"}]}
   ]
 }
 JSON

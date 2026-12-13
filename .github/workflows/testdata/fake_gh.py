@@ -7,7 +7,7 @@ script makes:
 
   gh api repos/OWNER/REPO/pulls/NUMBER --jq '.head.sha // ""'
   gh api "repos/OWNER/REPO/actions/workflows/opencode.yml/runs?per_page=100&page=N"
-  gh api "repos/OWNER/REPO/actions/runs/RUN_ID/attempts/ATTEMPT/jobs"
+  gh api "repos/OWNER/REPO/actions/runs/RUN_ID/attempts/ATTEMPT[/jobs]"
   gh issue comment NUMBER --repo REPO --body-file PATH
 
 Fixture shape:
@@ -16,7 +16,8 @@ Fixture shape:
     {
       "id": 1001, "run_attempt": 2, "display_title": "oc #42",
       "attempts": [
-        {"status": "completed", "conclusion": "cancelled"},
+        {"status": "completed", "conclusion": "cancelled",
+         "jobs_response": {"total_count": 0, "jobs": []}},
         {"status": "completed", "conclusion": "success"}
       ]
     }
@@ -46,7 +47,7 @@ def main():
         path = args[1]
 
         if "/pulls/" in path and "actions" not in path:
-            print("deadbeefcafebabe00000000000000000000001")
+            print("deadbeefcafebabe00000000000000000000001\t2026-12-01T00:00:00Z")
             return 0
 
         if "/actions/workflows/opencode.yml/runs" in path:
@@ -70,6 +71,7 @@ def main():
                         "id": r["id"],
                         "display_title": r["display_title"],
                         "run_attempt": r["run_attempt"],
+                        **{key: r[key] for key in ("event", "status", "conclusion", "created_at") if key in r},
                     }
                     for r in chunk
                 ],
@@ -77,29 +79,31 @@ def main():
             print(json.dumps(out))
             return 0
 
-        if "/actions/runs/" in path and "/attempts/" in path and path.endswith("/jobs"):
-            # .../actions/runs/{run_id}/attempts/{attempt}/jobs
+        if "/actions/runs/" in path and "/attempts/" in path:
             parts = path.split("/")
             run_id = int(parts[parts.index("runs") + 1])
             attempt = int(parts[parts.index("attempts") + 1])
+            run = next((r for r in data.get("runs", []) if r["id"] == run_id), {})
+            attempts = run.get("attempts", [])
+            result = (
+                attempts[attempt - 1] if attempt <= len(attempts)
+                else {"status": "queued", "conclusion": None}
+            )
+
+            if not path.endswith("/jobs"):
+                print(f'{result["status"]}/{result["conclusion"]}')
+                return 0
 
             if run_id in data.get("jobs_api_down_for", []):
                 print(f"simulated API outage for run {run_id} jobs", file=sys.stderr)
                 return 1
 
-            run = next((r for r in data.get("runs", []) if r["id"] == run_id), None)
-            if run is None:
-                print(json.dumps({"jobs": []}))
-                return 0
-
-            attempts = run.get("attempts", [])
-            if attempt - 1 >= len(attempts):
-                # Attempt not (yet) recorded -> still in progress / queued.
-                job = {"name": "opencode", "status": "queued", "conclusion": None}
+            if "jobs_response" in result:
+                print(json.dumps(result["jobs_response"]))
             else:
-                a = attempts[attempt - 1]
-                job = {"name": "opencode", "status": a["status"], "conclusion": a["conclusion"]}
-            print(json.dumps({"jobs": [job]}))
+                job = {"name": "opencode", "status": result["status"],
+                       "conclusion": result["conclusion"]}
+                print(json.dumps({"jobs": [job]}))
             return 0
 
         print(f"unexpected gh api path: {path}", file=sys.stderr)
