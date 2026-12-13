@@ -1,0 +1,139 @@
+name: OpenCode model diagnostic
+
+on:
+  push:
+    branches: [infra/opencode-model-diagnostic-20261213]
+
+permissions: {}
+
+jobs:
+  request:
+    if: github.repository == 'SergGrey1992/ai-for-developers-project-387' && github.event.created && github.run_attempt == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Send one short model request
+        env:
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import re
+          import sys
+          import urllib.error
+          import urllib.request
+
+          key = os.environ.get("OPENCODE_API_KEY")
+          if not key:
+              sys.exit("OPENCODE_API_KEY unavailable to this job")
+
+          def safe_error(raw, key):
+              # Never reproduce arbitrary response text. Only identify allowlisted
+              # public codes and messages, after rejecting obvious credential echoes.
+              if not raw or len(raw) > 65536:
+                  return None
+              body = raw.decode("utf-8", errors="replace")
+              if key in body or re.search(
+                  r'authorization\s*[:=]|\bbearer\s+\S+|\b(?:oc_sk_|github_pat_|gh[pousr]_|sk-)[\w-]+'
+                  r'|"(?:api[_-]?key|access[_-]?token|refresh[_-]?token|token)"\s*:\s*"[^"]+'
+                  r'|\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+',
+                  body,
+                  re.IGNORECASE,
+              ):
+                  return None
+
+              try:
+                  decoded = json.loads(body)
+              except ValueError:
+                  decoded = None
+              if isinstance(decoded, dict):
+                  error = decoded.get("error")
+                  if isinstance(error, dict):
+                      payload = error
+                  elif isinstance(error, str):
+                      payload = {"code": decoded.get("code"), "message": error}
+                  else:
+                      payload = decoded
+                  code = payload.get("code")
+                  message = payload.get("message")
+                  messages = {
+                      "forbidden": "Access forbidden.",
+                      "unauthorized": "Authentication failed.",
+                      "invalid_api_key": "Invalid API key.",
+                      "invalid_key": "Invalid API key.",
+                      "missing_scope": "Required key permission is missing.",
+                      "insufficient_permissions": "Insufficient permissions.",
+                      "model_not_found": "Model not found.",
+                      "model_not_allowed": "Model access is not allowed.",
+                      "model_disabled": "Model is disabled.",
+                      "model_access_denied": "Model access denied.",
+                      "rate_limit_exceeded": "Rate limit exceeded.",
+                      "insufficient_quota": "Insufficient quota.",
+                      "policy_budget_exceeded": "Policy budget exceeded.",
+                  }
+                  if isinstance(code, str) and code in messages:
+                      return code, messages[code]
+                  known_sentences = (
+                      "Access denied", "Forbidden", "Invalid API key", "Invalid API key provided",
+                      "Insufficient permissions", "Model not found", "Policy budget exceeded",
+                      "Upstream request failed: Policy budget exceeded",
+                  )
+                  if isinstance(message, str):
+                      for sentence in known_sentences:
+                          if message.strip().rstrip(".").casefold() == sentence.casefold():
+                              return None, sentence + "."
+                  return None
+
+              # Recognize only the standard edge error format, never arbitrary HTML.
+              edge_error = re.fullmatch(r"\s*error code:\s*(1010|1020)\s*", body, re.IGNORECASE)
+              if edge_error:
+                  code = edge_error.group(1)
+                  description = {"1010": "Browser signature banned.", "1020": "Access denied."}
+                  return code, description[code]
+              return None
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, request, fp, code, message, headers, new_url):
+                  return None
+
+          payload = {
+              "model": "deepseek-v4.1-flash",
+              "messages": [{"role": "user", "content": "Return exactly OK and nothing else."}],
+              "reasoning_effort": "none",
+              "max_tokens": 128,
+              "stream": False,
+          }
+          request = urllib.request.Request(
+              "https://opencode.ai/inference/openai/v1/chat/completions",
+              data=json.dumps(payload).encode(),
+              headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+              method="POST",
+          )
+          opener = urllib.request.build_opener(NoRedirect)
+          try:
+              with opener.open(request, timeout=45) as response:
+                  status = response.status
+                  data = json.load(response)
+          except urllib.error.HTTPError as error:
+              print(f"HTTP {error.code}", flush=True)
+              try:
+                  diagnostic = safe_error(error.read(65537), key)
+              except (OSError, ValueError):
+                  diagnostic = None
+              if diagnostic:
+                  code, message = diagnostic
+                  if code:
+                      print(f"error_code={code}")
+                  print(f"error_message={message}")
+              sys.exit(1)
+          except (urllib.error.URLError, TimeoutError, ValueError):
+              sys.exit("Model request failed or returned invalid JSON; details withheld")
+
+          print(f"HTTP {status}")
+          choices = data.get("choices") or []
+          if choices and (choices[0].get("message", {}).get("content") or "").strip() == "OK":
+              print("Expected model response: OK")
+          else:
+              sys.exit("The model returned an unexpected answer; response body withheld")
+          PY
