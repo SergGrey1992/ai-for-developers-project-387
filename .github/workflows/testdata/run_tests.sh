@@ -33,7 +33,11 @@ ruby -ryaml -e '
   File.write(ARGV[1], step.fetch("run"))
   File.write(ARGV[2], admission.fetch("run"))
   File.write(ARGV[3], wf.fetch("run-name"))
-  File.write(ARGV[4], wf.fetch("jobs").fetch("report").fetch("steps").first.fetch("run"))
+  report = wf.fetch("jobs").fetch("report")
+  abort "unexpected report permissions" unless report.fetch("permissions") == {"issues" => "write", "pull-requests" => "write"}
+  abort "only report may write pull requests in opencode.yml" unless wf.fetch("jobs").select { |_, job| job.fetch("permissions", {})["pull-requests"] == "write" }.keys == ["report"]
+  abort "report must use only GITHUB_TOKEN" unless report.to_s.scan(/secrets\.([A-Z_]+)/).flatten == ["GITHUB_TOKEN"]
+  File.write(ARGV[4], report.fetch("steps").first.fetch("run"))
 ' "$ROOT/.github/workflows/opencode.yml" "$TMP/gate.sh" "$TMP/admission.sh" "$TMP/run-name.txt" "$TMP/report.sh" "$ROOT/.github/workflows/opencode-review.yml"
 
 mise exec -- node "$SCRIPT_DIR/check-comment-admission.cjs" "$TMP/run-name.txt"
@@ -334,9 +338,12 @@ grep -Fxq '<!-- opencode-agent-reply -->' "$TMP/missing-token.md"
 
 for is_pr in false true; do
   for status in infra timeout agent_failed; do
-    PATH="$TMP/bin:$PATH" FIXTURE="$TMP/f-basic.json" RUNNER_TEMP="$TMP" \
+    : > "$TMP/comments.log"
+    PATH="$TMP/bin:$PATH" FIXTURE="$TMP/f-basic.json" RUNNER_TEMP="$TMP" COMMENTS_LOG="$TMP/comments.log" \
       NUMBER=42 IS_PR="$is_pr" STATUS="$status" HEAD_SHA='' ATTEMPT='' \
-      REPO=owner/repo RUN_URL=https://github.example/run/999 bash "$TMP/report.sh"
+      REPO=owner/repo RUN_URL=https://github.example/run/999 bash "$TMP/report.sh" > "$TMP/report-out"
+    grep -Fxq 'https://github.example/comment' "$TMP/report-out"
+    cmp "$TMP/comment.md" "$TMP/comments.log"
     grep -Fxq '<!-- opencode-agent-reply -->' "$TMP/comment.md"
     if [ "$is_pr" = true ]; then
       grep -q 'учитывается в бюджете' "$TMP/comment.md"
@@ -346,7 +353,18 @@ for is_pr in false true; do
     fi
   done
 done
-echo "PASS: статусные комментарии помечены, сообщения о бюджете ограничены PR"
+echo "PASS: статусные комментарии идут через REST, сообщения о бюджете ограничены PR"
+
+: > "$TMP/comments.log"
+PATH="$TMP/bin:$PATH" FIXTURE="$TMP/f-basic.json" RUNNER_TEMP="$TMP" COMMENTS_LOG="$TMP/comments.log" \
+  NUMBER=42 IS_PR=true STATUS=limit_exhausted HEAD_SHA=deadbeef ATTEMPT=3 \
+  REPO=owner/repo RUN_URL=https://github.example/run/999/attempts/1 bash "$TMP/report.sh" > "$TMP/report-out"
+grep -Fxq 'https://github.example/comment' "$TMP/report-out"
+grep -Fxq '### Лимит попыток /oc исчерпан' "$TMP/comments.log"
+grep -Fxq -- '- Head SHA: `deadbeef`' "$TMP/comments.log"
+grep -Fxq -- '- [Логи запуска](https://github.example/run/999/attempts/1)' "$TMP/comments.log"
+echo "PASS: REST-комментарий об исчерпании лимита содержит SHA и ссылку на попытку"
+
 
 echo
 echo "=== ИТОГО: $pass пройдено, $fail провалено ==="

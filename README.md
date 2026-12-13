@@ -265,8 +265,9 @@ PAT публикует от имени своего владельца, поэт
 
 - `contents: read` — чтение репозитория.
 - `id-token: write` **намеренно не выдан**. Это не упрощение, а защита счётчика: см. «Модель угроз счётчика» ниже про то, почему это право опасно давать всему job'у.
-- `issues: write` — комментарии в issue и pull request через `gh` (используется gate-шагом и `report`-job, не моделью).
-- `pull-requests: read` — чтение номера и head SHA pull request для проверки fork и отчёта о лимите.
+- `issues: write` — публикация комментариев в issue. Это право используют шаг проверки допуска и задача `report`.
+- `pull-requests: read` у задачи `opencode` — чтение данных PR для проверки fork и счётчика.
+- `pull-requests: write` в `opencode.yml` получает только задача `report`. Она публикует статусы через REST `POST /issues/{number}/comments` со встроенным `GITHUB_TOKEN`.
 - `actions: read` — только для чтения истории запусков `opencode.yml` и job'ов внутри них (gate-шаг считает по этой истории бюджет попыток, см. «Лимит вызовов модели»). **Write здесь больше не нужен никому** — ни gate, ни тем более шагу модели, которому права на Actions не выдаются вовсе. `dispatch`/`cancel`/`delete` запусков по-прежнему требуют `actions: write`, которого в этом файле нет ни у одного шага или job'а.
 - `actions/checkout` выполняется с `persist-credentials: false`.
 - `timeout-minutes: 40` ограничивает job; шаг модели — 25 минут.
@@ -340,7 +341,7 @@ PAT публикует от имени своего владельца, поэт
 - [«Variables reference»](https://docs.github.com/en/actions/reference/workflows-and-actions/variables#default-environment-variables) перечисляет все переменные окружения, которые GitHub Actions выставляет автоматически каждому шагу (`GITHUB_SHA`, `GITHUB_REF` и т. д.) — `GITHUB_TOKEN` в этом списке нет. Он не является «обычной» переменной окружения и не появляется в процессе шага сам по себе.
 - `GITHUB_TOKEN` — это секрет и контекст (`${{ secrets.GITHUB_TOKEN }}` / `${{ github.token }}`), который должен быть явно подставлен в `env`/`with` конкретного шага; «An action can access the GITHUB_TOKEN through the `github.token` context even if the workflow does not explicitly pass the `GITHUB_TOKEN` to the action» ([«Use GITHUB_TOKEN for authentication in workflows»](https://docs.github.com/en/actions/tutorials/authenticate-with-github_token)) — это предупреждение относится к тому, что САМ экшен может сослаться на контекст внутри своего `action.yml` (например, как `actions/checkout` делает для входа `token: ${{ github.token }}` по умолчанию), а не к тому, что токен сам просачивается в окружение процесса.
 - Шаг модели запускает локально установленный CLI OpenCode через `run:` и передаёт ему `GH_ISSUES_TOKEN` в переменных `GITHUB_TOKEN` и `GH_TOKEN`.
-- Токены, заданные в `env:` ДРУГИХ шагов этого же job'а (gate, `report`), не переживают границу шага: GitHub Actions не разделяет `env:` шага между шагами — только запись в файл `$GITHUB_ENV` переживает остаток job'а, а наши шаги в `$GITHUB_ENV` ничего не пишут.
+- Токен, заданный в `env:` шага проверки допуска, действует только в этом шаге. Задача `report` получает свой встроенный токен. Ни один из этих шагов не записывает токены в `$GITHUB_ENV`.
 - Вывод: ambient `GITHUB_TOKEN`/`secrets.GITHUB_TOKEN` (с `actions: write`) структурно недоступен шагу модели ни через `github.token`, ни через дефолтные входы экшена, ни через файлы/переменные среды, унаследованные от других шагов — при условии, что мы сами не подставим его явно (а мы этого не делаем).
 - **Что НЕ проверено:** это анализ документации и исходников экшена, а не эмпирический прогон в реальном GitHub Actions (чтобы не тратить платные вызовы модели, workflow не запускался). Для авторизации CLI явно получает только `GH_ISSUES_TOKEN`. Этот путь ещё предстоит проверить в живом прогоне Actions.
 

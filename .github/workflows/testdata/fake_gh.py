@@ -9,6 +9,7 @@ script makes:
   gh api "repos/OWNER/REPO/actions/workflows/opencode.yml/runs?per_page=100&page=N"
   gh api "repos/OWNER/REPO/actions/runs/RUN_ID/attempts/ATTEMPT[/jobs]"
   gh issue comment NUMBER --repo REPO --body-file PATH
+  gh api --method POST repos/OWNER/REPO/issues/NUMBER/comments --field body=@PATH --jq .html_url
 
 Fixture shape:
 {
@@ -42,6 +43,18 @@ def load():
 def main():
     args = sys.argv[1:]
     data = load()
+
+    if args[:3] == ["api", "--method", "POST"]:
+        if (len(args) != 8 or args[3] != "repos/owner/repo/issues/42/comments"
+                or args[4] != "--field" or not args[5].startswith("body=@")
+                or args[6:] != ["--jq", ".html_url"]):
+            print(f"unexpected gh REST comment invocation: {args}", file=sys.stderr)
+            return 1
+        with open(args[5].removeprefix("body=@"), encoding="utf-8") as body:
+            with open(COMMENTS_LOG, "a", encoding="utf-8") as log:
+                log.write(body.read())
+        print("https://github.example/comment")
+        return 0
 
     if args[:1] == ["api"]:
         path = args[1]

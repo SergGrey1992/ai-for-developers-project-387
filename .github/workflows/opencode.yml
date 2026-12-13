@@ -473,7 +473,7 @@ jobs:
     timeout-minutes: 5
     permissions:
       issues: write
-      pull-requests: read
+      pull-requests: write
     steps:
       - name: Опубликовать статус
         env:
@@ -542,4 +542,5 @@ jobs:
             echo "_Сообщение создано автоматически; модель для него не вызывалась._"
           } > "$RUNNER_TEMP/comment.md"
 
-          gh issue comment "$NUMBER" --repo "$REPO" --body-file "$RUNNER_TEMP/comment.md"
+          gh api --method POST "repos/$REPO/issues/$NUMBER/comments" \
+            --field "body=@$RUNNER_TEMP/comment.md" --jq '.html_url'
