@@ -1,0 +1,102 @@
+name: OpenCode 403 support evidence
+
+on:
+  push:
+    branches: [infra/opencode-403-support-20261213]
+
+permissions: {}
+
+jobs:
+  request:
+    if: github.repository == 'SergGrey1992/ai-for-developers-project-387' && github.event.created && github.run_attempt == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Send one request and validate the complete error body
+        id: capture
+        env:
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+        run: |
+          python3 - <<'PY'
+          import datetime
+          import json
+          import os
+          import re
+          import sys
+          import urllib.error
+          import urllib.request
+          from pathlib import Path
+
+          def make_evidence(body, ray, status, timestamp, key, prompt):
+              # Only the complete, previously observed plain-text response is
+              # eligible for publication. No arbitrary provider text is redacted.
+              if status != 403 or not re.fullmatch(rb"[ \t\r\n]*error code: 1010[ \t\r\n]*", body):
+                  return None
+              metadata = f"UTC: {timestamp}\nHTTP: {status}\n"
+              if isinstance(ray, str) and re.fullmatch(r"[0-9a-f]{16,32}-[A-Z]{3}", ray):
+                  metadata += f"CF-Ray: {ray}\n"
+              report = (metadata + "\nBody:\n").encode() + body
+              if key.encode() in report or prompt.encode() in report:
+                  return None
+              return report
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, request, fp, code, message, headers, new_url):
+                  return None
+
+          key = os.environ.get("OPENCODE_API_KEY")
+          if not key:
+              sys.exit("OPENCODE_API_KEY unavailable; no request sent")
+          prompt = "Return exactly OK and nothing else."
+          payload = {
+              "model": "deepseek-v4.1-flash",
+              "messages": [{"role": "user", "content": prompt}],
+              "reasoning_effort": "none",
+              "max_tokens": 128,
+              "stream": False,
+          }
+          request = urllib.request.Request(
+              "https://opencode.ai/inference/openai/v1/chat/completions",
+              data=json.dumps(payload).encode(),
+              headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+              method="POST",
+          )
+          opener = urllib.request.build_opener(NoRedirect)
+          timestamp = datetime.datetime.now(datetime.timezone.utc).isoformat()
+          print(f"request_utc={timestamp}", flush=True)
+          try:
+              with opener.open(request, timeout=45) as response:
+                  print(f"HTTP {response.status}", flush=True)
+                  data = json.load(response)
+          except urllib.error.HTTPError as error:
+              print(f"HTTP {error.code}", flush=True)
+              try:
+                  body = error.read(4097)
+                  evidence = (
+                      make_evidence(body, error.headers.get("CF-Ray"), error.code, timestamp, key, prompt)
+                      if len(body) <= 4096 else None
+                  )
+              except (OSError, ValueError):
+                  evidence = None
+              if evidence is not None:
+                  (Path(os.environ["RUNNER_TEMP"]) / "opencode-403.txt").write_bytes(evidence)
+                  with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as outputs:
+                      print("verified=true", file=outputs)
+              sys.exit(1)
+          except (urllib.error.URLError, TimeoutError, ValueError):
+              sys.exit("Request failed or returned invalid JSON; details withheld")
+
+          choices = data.get("choices") or []
+          if not choices or (choices[0].get("message", {}).get("content") or "").strip() != "OK":
+              sys.exit("Unexpected model response; details withheld")
+          print("Expected model response: OK")
+          PY
+
+      - name: Upload only validated evidence
+        if: always() && steps.capture.outputs.verified == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: opencode-403
+          path: ${{ runner.temp }}/opencode-403.txt
+          if-no-files-found: error
+          retention-days: 7
