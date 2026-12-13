@@ -1,0 +1,39 @@
+name: OpenCode 2.3.2 installer smoke
+
+on:
+  push:
+    branches: [infra/opencode-v2-installer-smoke-20261213]
+
+permissions: {}
+
+jobs:
+  cli:
+    if: ${{ github.event.created && github.run_attempt == '1' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Install with the exact review workflow command
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl -fsSL https://opencode.ai/v2/install | bash -s -- --version 2.3.2 --no-modify-path
+          echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
+      - name: Start the CLI without inference
+        shell: bash
+        env:
+          OPENCODE_DISABLE_AUTOUPDATE: "true"
+          OPENCODE_DISABLE_MODELS_FETCH: "true"
+        run: |
+          set -euo pipefail
+          test "$(command -v opencode)" = "$HOME/.opencode/bin/opencode"
+          version=$(opencode --version)
+          case "$version" in
+            "2.3.2"|"opencode v2.3.2") printf '%s\n' "$version" ;;
+            *) echo "Unexpected CLI version"; exit 1 ;;
+          esac
+          opencode run --standalone --archived --agent ci-reviewer --help > "$RUNNER_TEMP/run-help.txt"
+          for flag in --standalone --archived --agent; do
+            grep -Fq -- "$flag" "$RUNNER_TEMP/run-help.txt"
+          done
+          opencode models --standalone > "$RUNNER_TEMP/models.txt"
+          echo "OpenCode run flags and standalone model catalog verified without inference."
