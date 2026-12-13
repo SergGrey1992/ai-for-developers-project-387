@@ -1,0 +1,234 @@
+name: OpenCode Admission Probe
+run-name: &oc_run_name >-
+  ${{ github.event.comment.body == 'probe387v1 legacy' && 'oc #11' ||
+    format('oc:v1 #{0} comment:{1} {2}',
+      github.event.pull_request.number,
+      github.event.comment.id,
+      (github.event.comment.user.type != 'Bot' &&
+        contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association) &&
+        startsWith(github.event.comment.body, 'probe387v1 run')) && 'admitted' || 'ignored') }}
+
+on:
+  pull_request:
+    types: [synchronize]
+  pull_request_review_comment:
+    types: [created]
+
+concurrency:
+  group: opencode-admission-probe-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: false
+  queue: max
+
+jobs:
+  admission:
+    if: >
+      github.event_name == 'pull_request_review_comment' &&
+      github.event.pull_request.number == 11 &&
+      github.event.pull_request.draft &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      admitted: ${{ steps.classify.outputs.admitted }}
+    steps:
+      - id: classify
+        env:
+          RUN_NAME: *oc_run_name
+        run: |
+          case "$RUN_NAME" in
+            'oc:v1 #'* 'admitted') echo "admitted=true" >> "$GITHUB_OUTPUT" ;;
+            'oc:v1 #'* 'ignored') echo "admitted=false" >> "$GITHUB_OUTPUT" ;;
+            'oc #11') echo "admitted=false" >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error::Неизвестный формат имени запуска."; exit 1 ;;
+          esac
+
+  opencode:
+    needs: admission
+    if: needs.admission.outputs.admitted == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      actions: read
+      pull-requests: read
+    steps:
+      - name: Проверить лимит попыток
+        id: gate
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          ISSUE_IS_PR: ${{ github.event.issue.pull_request != null }}
+        run: |
+          set -euo pipefail
+
+          if [ "$EVENT_NAME" = "pull_request_review_comment" ] || [ "$ISSUE_IS_PR" = "true" ]; then
+            IS_PR=true
+          else
+            IS_PR=false
+          fi
+
+          NUMBER="${PR_NUMBER:-$ISSUE_NUMBER}"
+          if [ -z "$NUMBER" ] || [ "$NUMBER" = "null" ]; then
+            echo "::error::Не удалось определить номер issue или pull request."
+            echo "allowed=false" >> "$GITHUB_OUTPUT"
+            echo "status=infra" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "number=$NUMBER" >> "$GITHUB_OUTPUT"
+
+          if [ "$IS_PR" != "true" ]; then
+            echo "Событие относится к issue #${NUMBER}: лимит на pull request не применяется."
+            echo "allowed=true" >> "$GITHUB_OUTPUT"
+            echo "status=not_pr" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "Pull request #${NUMBER}: проверяю лимит попыток."
+
+          PR_API="repos/${REPO}/pulls/${NUMBER}"
+          pr_metadata=""
+          for _ in 1 2 3; do
+            pr_metadata=$(gh api "$PR_API" --jq '[.head.sha, .created_at] | @tsv' 2>/dev/null || true)
+            if [ -n "$pr_metadata" ]; then
+              break
+            fi
+            sleep 2
+          done
+          IFS=$'\t' read -r head_sha pr_created_at <<<"$pr_metadata"
+          echo "head_sha=${head_sha}" >> "$GITHUB_OUTPUT"
+          if [ -z "$pr_created_at" ]; then
+            echo "::error::Не удалось установить дату создания PR #${NUMBER}."
+            echo "allowed=false" >> "$GITHUB_OUTPUT"
+            echo "status=infra" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          CURRENT_RUN_ID="$GITHUB_RUN_ID"
+          CURRENT_ATTEMPT="$GITHUB_RUN_ATTEMPT"
+          RUNS_API="repos/${REPO}/actions/workflows/opencode-admission-probe.yml/runs"
+          RUN_NAME_PATTERN='^oc:v1 #([1-9][0-9]*) comment:[1-9][0-9]* (admitted|ignored)$'
+          LEGACY_NAME_PATTERN='^oc #([1-9][0-9]*)$'
+
+          # Пустой список jobs не доказывает пропуск. Для комментария с
+          # признаком admitted подтверждаем отмену по конкретной попытке.
+          attempt_completed() {
+            local endpoint="$1" job_state
+            job_state=$(gh api "${endpoint}/jobs" |
+              jq -er '.jobs | map(select(.name == "opencode")) |
+                if length == 0 then "missing"
+                elif length == 1 then [.[0].status, .[0].conclusion] | join("/")
+                else error("duplicate opencode jobs") end') || return 1
+
+            case "$job_state" in
+              completed/success|completed/failure|completed/cancelled|completed/timed_out|completed/action_required|completed/neutral|completed/stale)
+                return 0
+                ;;
+              missing)
+                local attempt_state
+                attempt_state=$(gh api "$endpoint" --jq '[.status, .conclusion] | join("/")') || return 1
+                [ "$attempt_state" = "completed/cancelled" ]
+                ;;
+              *) return 1 ;;
+            esac
+          }
+
+          count_admitted() {
+            local page=1 total=0 seen_current=false runs returned run run_title run_created_at
+            local run_id max_attempt attempt
+            while :; do
+              runs=$(gh api "${RUNS_API}?event=pull_request_review_comment&per_page=100&page=${page}" |
+                jq -cer '.workflow_runs | if type == "array" then . else error("invalid run list") end') || return 1
+              returned=$(jq 'length' <<<"$runs") || return 1
+
+              while IFS= read -r run; do
+                run_title=$(jq -r '.display_title // ""' <<<"$run") || return 1
+                if [[ "$run_title" =~ $RUN_NAME_PATTERN ]]; then
+                  [ "${BASH_REMATCH[1]}" = "$NUMBER" ] || continue
+                  [ "${BASH_REMATCH[2]}" = "admitted" ] || continue
+                elif [[ "$run_title" =~ $LEGACY_NAME_PATTERN ]]; then
+                  [ "${BASH_REMATCH[1]}" = "$NUMBER" ] || continue
+                  echo "::error::У старого запуска для PR #${NUMBER} нет признака допуска." >&2
+                  return 1
+                else
+                  # Без номера в имени старый комментарий нельзя надёжно
+                  # привязать к PR. Исключаем лишь историю до создания PR.
+                  run_created_at=$(jq -r '.created_at // ""' <<<"$run") || return 1
+                  if [[ -n "$run_created_at" && "$run_created_at" < "$pr_created_at" ]]; then
+                    continue
+                  fi
+                  echo "::error::Запуск с неизвестным форматом мог относиться к PR #${NUMBER}." >&2
+                  return 1
+                fi
+
+                run_id=$(jq -er '.id' <<<"$run") || return 1
+                max_attempt=$(jq -er '.run_attempt' <<<"$run") || return 1
+                [[ "$run_id" =~ ^[1-9][0-9]*$ && "$max_attempt" =~ ^[1-9][0-9]*$ ]] || return 1
+                if [ "$run_id" = "$CURRENT_RUN_ID" ]; then
+                  seen_current=true
+                  max_attempt=$((CURRENT_ATTEMPT - 1))
+                fi
+
+                for ((attempt = 1; attempt <= max_attempt; attempt++)); do
+                  if ! attempt_completed "repos/${REPO}/actions/runs/${run_id}/attempts/${attempt}"; then
+                    echo "::error::Недостаточно данных о допущенном запуске ${run_id}, попытка ${attempt}." >&2
+                    return 1
+                  fi
+                  total=$((total + 1))
+                done
+              done < <(jq -c '.[]' <<<"$runs")
+
+              [ "$returned" -ge 100 ] || break
+              page=$((page + 1))
+              if [ "$page" -gt 50 ]; then
+                echo "::error::Не удалось проверить все страницы истории OpenCode." >&2
+                return 1
+              fi
+            done
+
+            if [ "$CURRENT_ATTEMPT" -gt 1 ] && [ "$seen_current" != "true" ]; then
+              echo "::error::История повторного запуска ${CURRENT_RUN_ID} недоступна." >&2
+              return 1
+            fi
+            echo "$total"
+          }
+
+          if ! attempts=$(count_admitted); then
+            echo "::error::Не удалось надёжно посчитать бюджет попыток по истории opencode.yml; модель не вызываю."
+            echo "allowed=false" >> "$GITHUB_OUTPUT"
+            echo "status=infra" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "Учтено попыток до текущей: ${attempts}."
+
+          if [ "$attempts" -ge 3 ]; then
+            echo "Лимит исчерпан: модель не вызывается."
+            echo "attempt=${attempts}" >> "$GITHUB_OUTPUT"
+            echo "allowed=false" >> "$GITHUB_OUTPUT"
+            echo "status=limit_exhausted" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          next=$((attempts + 1))
+          echo "attempt=${next}" >> "$GITHUB_OUTPUT"
+          echo "Попытка ${next} из 3: допуск в тестовом режиме. Эта же попытка (run_attempt=${CURRENT_ATTEMPT} запуска ${CURRENT_RUN_ID}) станет видна следующему /oc после завершения job'а — отдельно резервировать её не нужно."
+          echo "allowed=true" >> "$GITHUB_OUTPUT"
+          echo "status=allowed" >> "$GITHUB_OUTPUT"
+
+      - name: Записать результат проверки без модели
+        env:
+          GATE_STATUS: ${{ steps.gate.outputs.status }}
+          GATE_ALLOWED: ${{ steps.gate.outputs.allowed }}
+          GATE_ATTEMPT: ${{ steps.gate.outputs.attempt }}
+          HOLD: ${{ github.event.comment.body == 'probe387v1 run hold' }}
+        run: |
+          printf 'PROBE run=%s run_attempt=%s status=%s allowed=%s attempt=%s workflow_sha=%s\n' \
+            "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" "$GATE_STATUS" "$GATE_ALLOWED" "$GATE_ATTEMPT" "$GITHUB_WORKFLOW_SHA" |
+            tee -a "$GITHUB_STEP_SUMMARY"
+          if [ "$HOLD" = true ] && [ "$GATE_STATUS" = allowed ]; then
+            sleep 180
+          fi
