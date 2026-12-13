@@ -1,0 +1,264 @@
+name: OpenCode 2.3.2 DeepSeek read smoke
+run-name: OpenCode 2.3.2 DeepSeek read smoke
+
+on:
+  push:
+    branches: [infra/deepseek-opencode232-smoke-20261213]
+
+permissions: {}
+
+jobs:
+  smoke:
+    if: ${{ github.event.created && github.run_attempt == '1' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    steps:
+      - name: Install verified OpenCode 2.3.2
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location \
+            https://github.com/anomalyco/opencode/releases/download/v2.3.2/opencode-linux-x64.tar.gz \
+            --output "$RUNNER_TEMP/opencode.tar.gz"
+          printf '%s  %s\n' 563b5d663637226b6e3bb4bb6803281bc39b0d2cd88db06d674b6420aab009b0 "$RUNNER_TEMP/opencode.tar.gz" |
+            sha256sum --check
+          tar -xzf "$RUNNER_TEMP/opencode.tar.gz" -C "$RUNNER_TEMP" opencode
+          case "$("$RUNNER_TEMP/opencode" --version)" in
+            "opencode v2.3.2"|"2.3.2") ;;
+            *) exit 1 ;;
+          esac
+
+      - name: Read a file and verify the model response
+        env:
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          OPENCODE_SMOKE_BINARY: ${{ runner.temp }}/opencode
+        shell: bash
+        run: |
+          python3 - <<'PYTHON'
+          import datetime
+          import http.client
+          import json
+          import os
+          from pathlib import Path
+          import secrets
+          import subprocess
+          import tempfile
+          import threading
+          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+          MODEL = "deepseek-flash"
+          MAX_TOKENS = 256
+          TOKEN_FIELDS = (
+              "prompt_tokens", "completion_tokens", "total_tokens",
+              "prompt_cache_hit_tokens", "prompt_cache_miss_tokens",
+          )
+
+
+          class Relay(BaseHTTPRequestHandler):
+              def log_message(self, *_args):
+                  pass
+
+              def do_POST(self):
+                  try:
+                      self.relay()
+                  except (AttributeError, KeyError, TypeError, ValueError):
+                      self.send_error(400)
+                  except (OSError, http.client.HTTPException):
+                      print("diagnostic=transport_error", flush=True)
+
+              def relay(self):
+                  size = int(self.headers["Content-Length"])
+                  if self.path != "/v1/chat/completions" or not 0 < size <= 250_000:
+                      return self.send_error(400)
+                  if self.headers.get("Authorization") != "Bearer " + self.server.key:
+                      return self.send_error(401)
+                  payload = json.loads(self.rfile.read(size))
+                  if payload.get("model") != MODEL or payload.get("stream") is not True:
+                      return self.send_error(400)
+                  tools = payload.get("tools") or []
+                  if not any(tool.get("function", {}).get("name") == "read" for tool in tools):
+                      return self.send_error(400)
+
+                  results = [m for m in payload["messages"] if m["role"] == "tool"]
+                  phase = 2 if results else 1
+                  if results and (len(results) != 1 or self.server.marker not in str(results[0]["content"])):
+                      return self.send_error(400)
+                  with self.server.lock:
+                      if self.server.requests != phase - 1:
+                          self.server.blocked += 1
+                          return self.send_error(400)
+                      self.server.requests += 1
+
+                  payload.pop("max_completion_tokens", None)
+                  payload["max_tokens"] = MAX_TOKENS
+                  payload["reasoning_effort"] = "low"
+                  payload["stream_options"] = {"include_usage": True}
+                  upstream = http.client.HTTPSConnection("api.deepseek.com", timeout=22)
+                  try:
+                      when = datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+                      print(f"request_{phase}_utc={when}", flush=True)
+                      upstream.request("POST", "/v1/chat/completions", body=json.dumps(payload), headers={
+                          "Authorization": "Bearer " + self.server.key,
+                          "Content-Type": "application/json",
+                      })
+                      response = upstream.getresponse()
+                      print(f"request_{phase}_http={response.status}", flush=True)
+                      if response.status != 200:
+                          return self.send_error(400)
+                      self.send_response(200)
+                      self.send_header("Content-Type", "text/event-stream")
+                      self.end_headers()
+                      self.forward_events(response, phase)
+                  finally:
+                      upstream.close()
+
+              def forward_events(self, response, phase):
+                  sent = 0
+                  while line := response.readline(131073):
+                      sent += len(line)
+                      if sent > 131072:
+                          raise ValueError("Response exceeded limit")
+                      if line.startswith(b"data: "):
+                          content = line[6:].strip()
+                          if content != b"[DONE]":
+                              usage = json.loads(content).get("usage")
+                              if isinstance(usage, dict):
+                                  self.server.usage[phase] = {
+                                      field: usage[field] for field in TOKEN_FIELDS
+                                      if type(usage.get(field)) is int and 0 <= usage[field] <= 1_000_000
+                                  }
+                      self.wfile.write(line)
+                      self.wfile.flush()
+
+
+          class LocalServer(ThreadingHTTPServer):
+              def handle_error(self, request, client_address):
+                  print("diagnostic=local_relay_error", flush=True)
+
+
+          def main():
+              key = os.environ.get("DEEPSEEK_API_KEY")
+              if not key:
+                  print("diagnostic=missing_secret")
+                  return 1
+              binary = os.environ["OPENCODE_SMOKE_BINARY"]
+              with tempfile.TemporaryDirectory() as directory, LocalServer(("127.0.0.1", 0), Relay) as server:
+                  root = Path(directory).resolve()
+                  repo = root / "repo"
+                  subprocess.run(["git", "init", "--quiet", str(repo)], check=True)
+                  server.marker = "check-" + secrets.token_hex(6)
+                  (repo / "fixture.txt").write_text(server.marker + "\n")
+                  server.key = key
+                  server.lock = threading.Lock()
+                  server.requests = 0
+                  server.blocked = 0
+                  server.usage = {}
+
+                  config = repo / "opencode.json"
+                  config.write_text(json.dumps({
+                      "providers": {"deepseek": {"settings": {"baseURL": f"http://127.0.0.1:{server.server_port}/v1"}}},
+                      "agents": {
+                          "ci-reviewer": {
+                              "description": "Независимое ревью pull request без изменения кода",
+                              "mode": "primary",
+                              "disabled": False,
+                              "system": "Ты — независимый ревьюер. Проверяй соответствие спецификации и качество изменений. Не меняй файлы и не запускай команды.",
+                              "permissions": [
+                                  {
+                                      "action": "edit",
+                                      "resource": "*",
+                                      "effect": "deny"
+                                  },
+                                  {
+                                      "action": "shell",
+                                      "resource": "*",
+                                      "effect": "deny"
+                                  },
+                                  {
+                                      "action": "subagent",
+                                      "resource": "*",
+                                      "effect": "deny"
+                                  },
+                                  {
+                                      "action": "webfetch",
+                                      "resource": "*",
+                                      "effect": "deny"
+                                  },
+                                  {
+                                      "action": "websearch",
+                                      "resource": "*",
+                                      "effect": "deny"
+                                  },
+                                  {
+                                      "action": "read",
+                                      "resource": "*",
+                                      "effect": "allow"
+                                  },
+                                  {
+                                      "action": "glob",
+                                      "resource": "*",
+                                      "effect": "allow"
+                                  },
+                                  {
+                                      "action": "grep",
+                                      "resource": "*",
+                                      "effect": "allow"
+                                  }
+                              ]
+                          }
+                      },
+                  }))
+                  env = {
+                      "PATH": os.environ["PATH"], "CI": "true", "DEEPSEEK_API_KEY": key,
+                      "OPENCODE_CONFIG": str(config), "OPENCODE_DISABLE_AUTOUPDATE": "true",
+                      "OPENCODE_DISABLE_MODELS_FETCH": "true",
+                      "HTTP_PROXY": "http://127.0.0.1:1", "HTTPS_PROXY": "http://127.0.0.1:1",
+                      "ALL_PROXY": "http://127.0.0.1:1", "NO_PROXY": "127.0.0.1",
+                  }
+                  for item in ("CONFIG", "DATA", "CACHE", "STATE"):
+                      env[f"XDG_{item}_HOME"] = str(root / item.lower())
+
+                  worker = threading.Thread(target=server.serve_forever, daemon=True)
+                  worker.start()
+                  try:
+                      result = subprocess.run([
+                          binary, "run", "--standalone", "--archived", "--agent", "ci-reviewer",
+                          "--title", "DeepSeek read smoke", "--format", "json",
+                          "--model", "deepseek/" + MODEL,
+                          "Use the read tool to read fixture.txt. Reply with its single line exactly, with no formatting.",
+                      ], cwd=repo, env=env, text=True, capture_output=True, timeout=70)
+                      events = []
+                      for line in result.stdout.splitlines():
+                          try:
+                              event = json.loads(line)
+                          except ValueError:
+                              continue
+                          if isinstance(event, dict):
+                              events.append(event)
+                      read = any(
+                          e.get("type") == "tool_use" and e["part"]["tool"] == "read"
+                          and e["part"]["state"]["status"] == "completed"
+                          and server.marker in str(e["part"]["state"].get("output"))
+                          for e in events
+                      )
+                      answer = "".join(e["part"]["text"] for e in events if e.get("type") == "text").strip()
+                      matched = answer == server.marker
+                      print(f"tool_read={'pass' if read else 'fail'}")
+                      print(f"control_line={'pass' if matched else 'fail'}")
+                      print(f"cli_exit={result.returncode}")
+                      return 0 if read and matched and server.requests == 2 and result.returncode == 0 else 1
+                  except subprocess.TimeoutExpired:
+                      print("diagnostic=cli_timeout")
+                      return 1
+                  finally:
+                      server.shutdown()
+                      print(f"deepseek_requests={server.requests}")
+                      print(f"repeat_requests_blocked={server.blocked}")
+                      for phase, usage in sorted(server.usage.items()):
+                          for field, value in usage.items():
+                              print(f"request_{phase}_{field}={value}")
+
+
+          if __name__ == "__main__":
+              raise SystemExit(main())
+          PYTHON
