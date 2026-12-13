@@ -1,0 +1,122 @@
+name: OpenCode Triage
+
+on:
+  issues:
+    types: [opened]
+
+# Не больше одного разбора на репозиторий. Если приходит ещё одно обращение,
+# пока идёт разбор, запуск ждёт освобождения группы; GitHub хранит один
+# ожидающий запуск на группу.
+concurrency:
+  group: opencode-triage-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  # В payload события `opened` метки есть только тогда, когда их передали в том
+  # же вызове создания. Перечитываем актуальные метки, чтобы не запускать разбор
+  # для тикетов, которым `ready-for-agent` поставили сразу после создания
+  # (так работает /to-tickets).
+  guard:
+    if: |
+      github.event.issue.user.type != 'Bot' &&
+      !endsWith(github.event.issue.user.login, '[bot]') &&
+      contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.issue.author_association) &&
+      !contains(github.event.issue.labels.*.name, 'ready-for-agent') &&
+      !contains(github.event.issue.labels.*.name, 'ready-for-human') &&
+      !contains(github.event.issue.labels.*.name, 'wontfix')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: read
+    outputs:
+      skip: ${{ steps.labels.outputs.skip }}
+    steps:
+      - name: Проверить актуальные метки
+        id: labels
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          labels=$(gh issue view "$ISSUE_NUMBER" --repo "$REPO" --json labels --jq '[.labels[].name] | join(",")')
+          echo "Метки: ${labels:-нет}"
+
+          case ",${labels}," in
+            *",ready-for-agent,"*|*",ready-for-human,"*|*",wontfix,"*)
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              ;;
+            *)
+              echo "skip=false" >> "$GITHUB_OUTPUT"
+              ;;
+          esac
+
+  triage:
+    needs: guard
+    if: needs.guard.outputs.skip != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Забрать репозиторий
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Запустить OpenCode
+        uses: anomalyco/opencode/github@latest
+        env:
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+          # Запрет доступа к путям вне репозитория (OpenCode 1 читает inline-права).
+          OPENCODE_PERMISSION: '{"external_directory":"deny"}'
+          OPENCODE_DISABLE_AUTOUPDATE: "true"
+          # GITHUB_TOKEN нужен action в режиме use_github_token, GH_TOKEN — для gh.
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          model: opencode/deepseek-v4.1-flash
+          use_github_token: true
+          share: "false"
+          prompt: |
+            Ты — автотриаж обращений в GitHub Issues проекта «Календарь звонков»
+            (репозиторий SergGrey1992/ai-for-developers-project-387).
+            Твоя задача — разобраться в обращении и предложить следующий шаг.
+            Не меняй код: не редактируй файлы, не создавай ветки, коммиты и pull request,
+            не создавай новые issue, не меняй заголовок и описание, не запускай деплой
+            и не закрывай issue. Разрешены только чтение, комментарии и смена меток.
+
+            Перед выводами прочитай:
+            - AGENTS.md;
+            - docs/agents/issue-tracker.md, docs/agents/triage-labels.md, docs/agents/domain.md;
+            - GLOSSARY.md и относящиеся к теме ADR из docs/adr/;
+            - README.md и код приложения: apps/api, apps/web, packages/contract, packages/sdk.
+
+            Порядок работы:
+            1. Изучи обращение: заголовок, тело, комментарии, автора и текущие метки
+               (`gh issue view <номер> --json number,title,body,labels,comments`).
+            2. Найди в текущем приложении код, который относится к запросу. Проверь,
+               не реализовано ли уже то, о чём просят, и укажи конкретные файлы и
+               функции, где смотрел.
+            3. Если информации не хватает, чтобы понять проблему или ожидаемое поведение:
+               - задай в комментарии конкретные и выполнимые вопросы (не «дайте больше деталей»);
+               - перечисли, что уже удалось установить;
+               - поставь метку `needs-info` и, если категория очевидна, `bug` или `enhancement`;
+               - не выдумывай требования и не подавай предположения как согласованное решение.
+            4. Если информации достаточно:
+               - коротко сформулируй понимание запроса и ожидаемое поведение;
+               - покажи, где в коде находится относящийся к запросу код;
+               - предложи следующий шаг и оцени, готов ли запрос к реализации;
+               - поставь ровно одну метку состояния из docs/agents/triage-labels.md
+                 (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`)
+                 и, если категория очевидна, одну метку `bug` или `enhancement`;
+               - не переводи в `ready-for-agent`, пока не хватает воспроизведения,
+                 ожидаемого поведения или критериев готовности.
+            5. Не создавай новых меток. Применяй только существующие: проверь `gh label list`.
+               Каждый комментарий начинай со строки:
+               > *This was generated by AI during triage.*
+
+            Пиши по-русски. Заверши комментарий явной строкой «Следующий шаг: ...».
