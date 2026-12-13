@@ -16,7 +16,7 @@ jobs:
     # Draft не проверяем. PR из fork пропускаем: точного head SHA нет в этом
     # репозитории, а checkout по SHA из fork может не найти объект.
     if: >
-      (github.event.pull_request.draft == false || github.event.pull_request.number == 11) &&
+      github.event.pull_request.draft == false &&
       github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 30
