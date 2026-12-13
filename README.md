@@ -300,7 +300,7 @@ Workflow реагирует только на новые комментарии:
 |---|---|---|
 | Обычный `/oc` | да | новый `run_id`, `run_attempt=1`, job не skipped |
 | **Re-run** (кнопка «Re-run all jobs» / `gh run rerun`) | да | тот же `run_id`, `run_attempt` увеличивается на 1 — считается как отдельная попытка через собственный запрос к этой попытке |
-| **Re-run failed jobs** | да | механизм тот же: `run_attempt` того же `run_id` растёт, единственный job `opencode` переигрывается целиком (gate внутри него тоже) |
+| **Re-run failed jobs** | да | механизм тот же: `run_attempt` того же `run_id` растёт, при повторе задания `opencode` шаг gate выполняется снова |
 | Отмена до старта задания | По признаку допуска | `admitted` считается при `completed/cancelled` той же попытки, `ignored` пропускается. Без надёжного признака срабатывает `infra`. |
 | Отмена после старта, тайм-аут | да | `conclusion` ≠ `skipped` |
 | Комментарий не от `/oc`/бота/недоверенного автора | **нет** | job `opencode` получает `conclusion: skipped` |
@@ -356,7 +356,7 @@ Workflow реагирует только на новые комментарии:
 
 **Одновременные запросы.** Без изменений: `queue: max` нужен не для того, чтобы подсчёт был технически возможен (он теперь read-only и не содержит состояния гонки на запись), а чтобы несколько параллельно стартующих `/oc` не прочитали один и тот же «ещё не обновившийся» счёт истории и не прошли gate одновременно, превысив лимит на старте.
 
-**Re-run failed jobs.** Подтверждено документацией [«Re-running workflows and jobs»](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs): «When you re-run failed jobs or a specific job, GitHub also re-runs the jobs that depend on them.» Поскольку в `opencode.yml` ровно один job `opencode` (а `gate` — не отдельный job, а шаг внутри него), «Re-run failed jobs» после падения модели обязательно переигрывает тот же единственный job целиком — включая `gate` — и создаёт новый `run_attempt`, который следующий подсчёт увидит как отдельную попытку через собственный запрос `GET .../attempts/{N}/jobs`.
+**Re-run failed jobs.** При повторе упавшего задания `opencode` повторяется и шаг gate. Счётчик проверяет результаты каждой попытки по отдельности. [Повторные запуски GitHub Actions](https://docs.github.com/en/actions/how-tos/manage-workflow-runs/re-run-workflows-and-jobs)
 
 **Ограничения, которые я не могу закрыть полностью:**
 
