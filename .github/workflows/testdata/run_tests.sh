@@ -19,14 +19,14 @@ ruby -ryaml -e '
   abort "run-name and admission must reuse the same expression" unless wf.fetch("run-name") == admission.fetch("env").fetch("RUN_NAME")
   model = "deepseek/deepseek-flash"
   secret = "${{ secrets.DEEPSEEK_API_KEY }}"
-  command_step = wf.fetch("jobs").fetch("opencode").fetch("steps").find { |s| s["id"] == "model" }
+  command_step = wf.fetch("jobs").fetch("agent").fetch("steps").find { |s| s["id"] == "model" }
   review_wf = YAML.respond_to?(:unsafe_load_file) ? YAML.unsafe_load_file(ARGV[5]) : YAML.load_file(ARGV[5])
   review_step = review_wf.fetch("jobs").fetch("review").fetch("steps").find { |s| s["id"] == "review" }
   [command_step, review_step].each do |step|
     env = step.fetch("env")
     abort "expected only the direct DeepSeek key" unless env["DEEPSEEK_API_KEY"] == secret && !env.key?("OPENCODE_API_KEY")
   end
-  abort "expected the DeepSeek model for /oc" unless command_step.fetch("env")["MODEL"] == model
+  abort "expected the DeepSeek model for /oc" unless command_step.fetch("run").include?("--model #{model}")
   abort "expected the DeepSeek model for review" unless review_step.fetch("run").match?(/--model #{Regexp.escape(model)}\s/)
   puts "PASS: команды и авторевью используют прямой провайдер DeepSeek"
   step = wf.fetch("jobs").fetch("opencode").fetch("steps").find { |s| s["id"] == "gate" }
@@ -35,10 +35,18 @@ ruby -ryaml -e '
   File.write(ARGV[3], wf.fetch("run-name"))
   report = wf.fetch("jobs").fetch("report")
   abort "unexpected report permissions" unless report.fetch("permissions") == {"issues" => "write", "pull-requests" => "write"}
-  abort "only report may write pull requests in opencode.yml" unless wf.fetch("jobs").select { |_, job| job.fetch("permissions", {})["pull-requests"] == "write" }.keys == ["report"]
+  writers = wf.fetch("jobs").select { |_, job| job.fetch("permissions", {})["pull-requests"] == "write" }.keys
+  abort "unexpected GitHub token writers" unless writers.sort == ["publish-issue", "report"]
+  agent = wf.fetch("jobs").fetch("agent")
+  abort "agent may not access GitHub write or Actions permissions" unless agent["permissions"] == {"contents" => "read"}
+  abort "unexpected agent secret" unless agent.to_s.scan(/secrets\.([A-Z_]+)/).flatten == ["DEEPSEEK_API_KEY"]
+  branch = wf.fetch("jobs").fetch("publish-pr")
+  abort "unexpected branch publisher secret" unless branch.to_s.scan(/secrets\.([A-Z_]+)/).flatten == ["AGENT_GITHUB_TOKEN"]
+  operation = wf.fetch("jobs").fetch("opencode").fetch("steps").find { |s| s["id"] == "operation" }
+  File.write(ARGV[6], operation.fetch("run"))
   abort "report must use only GITHUB_TOKEN" unless report.to_s.scan(/secrets\.([A-Z_]+)/).flatten == ["GITHUB_TOKEN"]
   File.write(ARGV[4], report.fetch("steps").first.fetch("run"))
-' "$ROOT/.github/workflows/opencode.yml" "$TMP/gate.sh" "$TMP/admission.sh" "$TMP/run-name.txt" "$TMP/report.sh" "$ROOT/.github/workflows/opencode-review.yml"
+' "$ROOT/.github/workflows/opencode.yml" "$TMP/gate.sh" "$TMP/admission.sh" "$TMP/run-name.txt" "$TMP/report.sh" "$ROOT/.github/workflows/opencode-review.yml" "$TMP/operation.sh"
 
 mise exec -- node "$SCRIPT_DIR/check-comment-admission.cjs" "$TMP/run-name.txt"
 
@@ -326,15 +334,25 @@ else
   fail=$((fail + 1))
 fi
 
-### 12. Отсутствие GH_ISSUES_TOKEN -> infra, модель не вызывается -------------
-run_case "нет GH_ISSUES_TOKEN -> infra" "$TMP/f-basic.json" 999 1 false false infra
-grep -q 'учитывается в бюджете' "$TMP/missing-token.md"
-run_case "обычное issue без GH_ISSUES_TOKEN -> infra" "$TMP/f-basic.json" 999 1 false false infra '' false
-if grep -q 'бюджет' "$TMP/missing-token.md"; then
-  echo "FAIL: обычное issue получило предупреждение о бюджете PR" >&2
-  exit 1
-fi
-grep -Fxq '<!-- opencode-agent-reply -->' "$TMP/missing-token.md"
+### 12. Операция и наличие ключей проверяются до запуска агента
+check_operation() {
+  : > "$TMP/operation-out"
+  COMMENT="$1" HAS_MODEL_KEY="$2" HAS_BRANCH_TOKEN="$3" IS_PR="$4" GITHUB_RUN_ATTEMPT="$5" \
+    HEAD_SHA=0123456789abcdef0123456789abcdef01234567 GITHUB_OUTPUT="$TMP/operation-out" bash "$TMP/operation.sh"
+  grep -Fxq "mode=$6" "$TMP/operation-out"
+  grep -Fxq "status=$7" "$TMP/operation-out"
+}
+check_operation '/oc прочитай файл' true false true 1 comment allowed
+check_operation '/oc прочитай файл' false false true 1 comment infra
+check_operation '/oc create-issue опиши задачу' true false false 1 create-issue allowed
+check_operation '/oc create-issue опиши задачу' true false false 2 create-issue publication_unavailable
+check_operation '/oc create-pr реализуй' true false false 1 create-pr publication_unavailable
+check_operation '/oc create-pr реализуй' true true true 1 create-pr publication_unavailable
+check_operation '/oc create-pr реализуй' true true false 1 create-pr allowed
+check_operation '/oc to-spec' true true false 1 comment skill_unsupported
+check_operation '/opencode /to-tickets' true true false 1 comment skill_unsupported
+check_operation '/oc implement-spec' true true true 1 comment skill_unsupported
+echo "PASS: 10 сценариев выбора операции и проверки ключей"
 
 for is_pr in false true; do
   for status in infra timeout agent_failed; do
@@ -369,3 +387,5 @@ echo "PASS: REST-комментарий об исчерпании лимита �
 echo
 echo "=== ИТОГО: $pass пройдено, $fail провалено ==="
 [ "$fail" -eq 0 ]
+
+PYTHONDONTWRITEBYTECODE=1 python3 "$SCRIPT_DIR/test-opencode-result.py"
