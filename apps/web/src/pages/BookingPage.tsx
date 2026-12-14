@@ -49,7 +49,11 @@ type GuestFormErrors = {
   booking?: string[];
 };
 
-function validateGuest(guestName: string, guestContact: string, guestTopic: string): GuestFormErrors {
+function validateGuest(
+  guestName: string,
+  guestContact: string,
+  guestTopic: string,
+): GuestFormErrors {
   const errors: GuestFormErrors = {};
   if (guestName.length === 0) {
     errors.guestName = "Укажите имя.";
@@ -480,7 +484,9 @@ export function BookingPage({ now }: BookingPageProps) {
                     onChange={(event) => setGuestTopic(event.target.value)}
                     aria-invalid={guestErrors.guestTopic ? "true" : "false"}
                     aria-describedby={
-                      guestErrors.guestTopic ? "guest-topic-error guest-topic-hint" : "guest-topic-hint"
+                      guestErrors.guestTopic
+                        ? "guest-topic-error guest-topic-hint"
+                        : "guest-topic-hint"
                     }
                   />
                   <p className="field-hint" id="guest-topic-hint">

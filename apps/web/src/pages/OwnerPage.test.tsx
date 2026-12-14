@@ -232,9 +232,7 @@ describe("страница владельца", () => {
 
   it("показывает тему разговора в карточке встречи, если она указана", async () => {
     fetchMeetingTypesMock.mockResolvedValue([meetingType]);
-    fetchUpcomingMeetingsMock.mockResolvedValue([
-      { ...meeting, guestTopic: "Вопрос по оплате" },
-    ]);
+    fetchUpcomingMeetingsMock.mockResolvedValue([{ ...meeting, guestTopic: "Вопрос по оплате" }]);
 
     renderOwnerPage();
 

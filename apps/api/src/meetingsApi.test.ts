@@ -193,9 +193,7 @@ describe("POST /meetings: валидация", () => {
     expect(response.json()).toEqual({
       code: "validation_error",
       message: "Проверьте правильность заполнения полей.",
-      fieldErrors: [
-        { field: "guestTopic", message: "Тема не должна быть длиннее 200 символов." },
-      ],
+      fieldErrors: [{ field: "guestTopic", message: "Тема не должна быть длиннее 200 символов." }],
     });
   });
 
