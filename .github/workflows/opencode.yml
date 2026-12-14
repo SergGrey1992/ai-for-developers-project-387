@@ -1,5 +1,18 @@
 name: opencode
 
+# GitHub saves the event classification even when a queued run is cancelled.
+run-name: >-
+  ${{ format('oc:v2 #{0} comment:{1} {2}',
+  github.event.issue.number || github.event.pull_request.number,
+  github.event.comment.id,
+  (github.event.comment.user.type == 'User' &&
+    !endsWith(github.event.comment.user.login, '[bot]') &&
+    contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association) &&
+    (startsWith(github.event.comment.body, '/oc ') || startsWith(github.event.comment.body, '/opencode ') ||
+     startsWith(github.event.comment.body, format('/oc{0}', fromJSON('"\n"'))) ||
+     startsWith(github.event.comment.body, format('/opencode{0}', fromJSON('"\n"'))) ||
+     contains(github.event.comment.body, ' /oc ') || contains(github.event.comment.body, ' /opencode '))) && 'admitted' || 'ignored') }}
+
 on:
   issue_comment:
     types: [created]
@@ -12,17 +25,19 @@ jobs:
       github.event.comment.user.type == 'User' &&
       !endsWith(github.event.comment.user.login, '[bot]') &&
       contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association) &&
-      (startsWith(github.event.comment.body, '/oc') ||
-       startsWith(github.event.comment.body, '/opencode') ||
-       contains(github.event.comment.body, ' /oc') ||
-       contains(github.event.comment.body, ' /opencode'))
+      (startsWith(github.event.comment.body, '/oc ') || startsWith(github.event.comment.body, '/opencode ') ||
+       startsWith(github.event.comment.body, format('/oc{0}', fromJSON('"\n"'))) ||
+       startsWith(github.event.comment.body, format('/opencode{0}', fromJSON('"\n"'))) ||
+       contains(github.event.comment.body, ' /oc ') || contains(github.event.comment.body, ' /opencode '))
     runs-on: ubuntu-latest
     timeout-minutes: 30
     concurrency:
       group: opencode-${{ github.event.issue.number || github.event.pull_request.number }}
       cancel-in-progress: false
+      queue: max
     permissions:
       contents: read
+      actions: read
       issues: write
       pull-requests: write
     defaults:
@@ -56,31 +71,65 @@ jobs:
               exit 0
             fi
             ref="refs/heads/$(jq -er '.head.ref' <<< "$pr")"
+            printf 'head_sha=%s\n' "$(jq -er '.head.sha' <<< "$pr")" >> "$GITHUB_OUTPUT"
           fi
           printf 'ref=%s\n' "$ref" >> "$GITHUB_OUTPUT"
 
-      - name: Set up Node.js
+      - name: Enforce pull request attempt budget
+        id: budget
         if: steps.request.outputs.ref != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HEAD_SHA: ${{ steps.request.outputs.head_sha }}
+        run: |
+          if [[ -z "$HEAD_SHA" ]]; then
+            echo 'allowed=true' >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          history=$(gh api --paginate --slurp \
+            "repos/$GITHUB_REPOSITORY/actions/workflows/opencode.yml/runs?per_page=100")
+          used=$(jq -er --arg number "$DISCUSSION_NUMBER" --arg run "$GITHUB_RUN_ID" \
+            --argjson attempt "$GITHUB_RUN_ATTEMPT" '
+            [.[] | .workflow_runs[] |
+              select(.id | tostring != $run) |
+              select(((.display_title | startswith("oc:v2 #" + $number + " ")) or
+                      (.display_title | startswith("oc:v1 #" + $number + " "))) and
+                     (.display_title | endswith(" admitted")))]
+            | unique_by(.id)
+            | map(.run_attempt - (if .status == "completed" then 0 else 1 end))
+            | (add // 0) + $attempt - 1
+          ' <<< "$history")
+
+          printf 'Использовано попыток для PR #%s: %s из 3.\n' "$DISCUSSION_NUMBER" "$used"
+          if (( used >= 3 )); then
+            echo 'reason=limit_exhausted' >> "$GITHUB_OUTPUT"
+          else
+            echo 'allowed=true' >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Node.js
+        if: steps.budget.outputs.allowed == 'true'
         uses: actions/setup-node@v6
         with:
           node-version: 24
           package-manager-cache: false
 
       - name: Install OpenCode and skills
-        if: steps.request.outputs.ref != ''
+        if: steps.budget.outputs.allowed == 'true'
         run: |
           npm install --global @opencode/cli@2.5.1
           npx --yes skills@latest add mattpocock/skills --skill '*' --agent opencode --global --yes
 
       - name: Checkout repository
-        if: steps.request.outputs.ref != ''
+        if: steps.budget.outputs.allowed == 'true'
         uses: actions/checkout@v7
         with:
           ref: ${{ steps.request.outputs.ref }}
           token: ${{ secrets.AGENT_GITHUB_TOKEN }}
 
       - name: Check repository skills
-        if: steps.request.outputs.ref != ''
+        if: steps.budget.outputs.allowed == 'true'
         run: |
           test -d docs/agents
           for skill in triage to-spec to-tickets implement-spec; do
@@ -91,7 +140,9 @@ jobs:
           done
 
       - name: Run OpenCode
-        if: steps.request.outputs.ref != ''
+        id: agent
+        timeout-minutes: 25
+        if: steps.budget.outputs.allowed == 'true'
         env:
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -112,13 +163,22 @@ jobs:
 
           comment_url=$(jq -er '.comment.html_url' "$GITHUB_EVENT_PATH")
           request=$(jq -er '.comment.body as $body | ($body | match("(^|[[:space:]])/(oc|opencode)[[:space:]]+")) as $command | $body[$command.offset + $command.length:]' "$GITHUB_EVENT_PATH")
+          diff_context=$(jq -r '
+            .comment | if .diff_hunk then
+              "Файл: \(.path), строка: \(.line // .original_line // "не указана")\n\(.diff_hunk)"
+            else "" end
+          ' "$GITHUB_EVENT_PATH")
           prompt=$(cat <<EOF
           Ты работаешь в репозитории $GITHUB_REPOSITORY над обсуждением #$DISCUSSION_NUMBER.
           Прочитай AGENTS.md и docs/agents/issue-tracker.md. Обсуждение и исходный комментарий ($comment_url) доступны через gh.
           Используй GH_TOKEN для чтения, публикации issue и промежуточных комментариев, если этого требует скилл.
           Если пользователь просит реализацию из issue, создай отдельную ветку. Если он просит правки в PR, работай с веткой этого PR.
           Отправляй ветки через git push. Для создания PR используй GH_TOKEN="\$AGENT_GITHUB_TOKEN" gh pr create.
+          Для коммитов соблюдай Conventional Commits и указывай номер тикета по AGENTS.md.
           Текст итогового ответа верни в OpenCode. Workflow опубликует его в обсуждении.
+
+          Контекст построчного комментария (если есть):
+          $diff_context
 
           Запрос пользователя:
           $request
@@ -126,10 +186,17 @@ jobs:
           )
 
           run_status=0
-          opencode run --standalone --auto --archived --format json \
+          timeout --signal=TERM --kill-after=15s 23m \
+            opencode run --standalone --auto --archived --format json \
             --model opencode/deepseek-v4.1-flash "$prompt" < /dev/null \
             > "$RUNNER_TEMP/opencode.jsonl" || run_status=$?
 
+          if [[ "$run_status" == '124' || "$run_status" == '137' ]]; then
+            echo 'reason=timeout' >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+
+          echo 'reason=agent_failed' >> "$GITHUB_OUTPUT"
           jq -ser --argjson status "$run_status" '
             if any(.[]; .type == "error") then
               ([.[] | select(.type == "error") | .error] | last)
@@ -141,11 +208,29 @@ jobs:
               | last // error("OpenCode returned no text")
             end
           ' "$RUNNER_TEMP/opencode.jsonl" > "$RUNNER_TEMP/opencode-reply.md"
+          echo "reason=" >> "$GITHUB_OUTPUT"
 
       - name: Post reply
-        if: steps.request.outputs.ref != ''
+        if: steps.budget.outputs.allowed == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh api --method POST "repos/$GITHUB_REPOSITORY/issues/$DISCUSSION_NUMBER/comments" \
             -F "body=@$RUNNER_TEMP/opencode-reply.md" --silent
+
+      - name: Report attempt status without OpenCode
+        if: |
+          always() && !cancelled() && steps.request.outputs.head_sha != '' &&
+          (steps.budget.outputs.reason == 'limit_exhausted' || failure())
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HEAD_SHA: ${{ steps.request.outputs.head_sha }}
+          REASON: ${{ steps.budget.outputs.reason || steps.agent.outputs.reason || 'infra' }}
+        run: |
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT"
+          {
+            printf 'Нужен человек. Статус: **%s**.\n\n' "$REASON"
+            printf -- '- Head SHA: %s\n- [Логи запуска](%s)\n' "$HEAD_SHA" "$run_url"
+          } > "$RUNNER_TEMP/opencode-status.md"
+          gh pr comment "$DISCUSSION_NUMBER" --repo "$GITHUB_REPOSITORY" \
+            --body-file "$RUNNER_TEMP/opencode-status.md"
