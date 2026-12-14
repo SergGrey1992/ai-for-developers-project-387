@@ -291,6 +291,7 @@ export function OwnerPage() {
                   <p>
                     {meeting.guestName}, {meeting.guestContact}
                   </p>
+                  {meeting.guestTopic && <p>Тема разговора: {meeting.guestTopic}</p>}
                 </li>
               ))}
             </ul>

@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Page } from "@playwright/test";
 
 function minskToday(): string {
   return new Intl.DateTimeFormat("en-CA", {
@@ -9,22 +9,21 @@ function minskToday(): string {
   }).format(new Date());
 }
 
-test("владелец создаёт тип встречи, гость записывается, владелец видит встречу", async ({
-  page,
-}) => {
-  const typeName = "Консультация e2e";
-  const guestName = "Анна Петрова";
-  const guestContact = "anna@example.com";
-
+async function createMeetingType(page: Page, typeName: string) {
   await page.goto("/owner");
   await page.getByLabel("Название").fill(typeName);
   await page.getByLabel("Описание").fill("Разбор вопросов по проекту");
   await page.getByLabel("Длительность, мин").fill("30");
   await page.getByRole("button", { name: "Создать тип встречи" }).click();
   await expect(page.getByRole("status")).toHaveText("Тип встречи создан");
+}
 
+async function bookMeeting(
+  page: Page,
+  options: { typeName: string; guestName: string; guestContact: string; guestTopic?: string },
+) {
   await page.goto("/booking");
-  await page.getByRole("button", { name: new RegExp(typeName) }).click();
+  await page.getByRole("button", { name: new RegExp(options.typeName) }).click();
 
   const today = minskToday();
   const enabledDates = await page
@@ -51,15 +50,39 @@ test("владелец создаёт тип встречи, гость запи
   expect(slotTime).toMatch(/^\d{2}:\d{2}$/);
   await firstSlot.click();
 
-  await page.getByLabel("Имя").fill(guestName);
-  await page.getByLabel("Контакт").fill(guestContact);
+  await page.getByLabel("Имя").fill(options.guestName);
+  await page.getByLabel("Контакт").fill(options.guestContact);
+  if (options.guestTopic) {
+    await page.getByLabel("Тема разговора").fill(options.guestTopic);
+  }
   await page.getByRole("button", { name: "Записаться", exact: true }).click();
 
   await expect(page.getByRole("heading", { name: "Вы записаны" })).toBeVisible();
+  return { dateLabel, slotTime };
+}
+
+test("гость записывается с темой разговора, владелец видит её в предстоящей встрече", async ({
+  page,
+}) => {
+  const typeName = "Консультация e2e";
+  const guestName = "Анна Петрова";
+  const guestContact = "anna@example.com";
+  const guestTopic = "Вопрос по оплате";
+
+  await createMeetingType(page, typeName);
+  const { dateLabel, slotTime } = await bookMeeting(page, {
+    typeName,
+    guestName,
+    guestContact,
+    guestTopic,
+  });
+
   const success = page.locator(".success-details");
   await expect(success).toContainText(typeName);
   await expect(success).toContainText(guestName);
   await expect(success).toContainText(guestContact);
+  await expect(success).toContainText("Тема разговора");
+  await expect(success).toContainText(guestTopic);
 
   await page.goto("/owner");
   const card = page.getByRole("listitem").filter({ hasText: guestName });
@@ -68,4 +91,33 @@ test("владелец создаёт тип встречи, гость запи
   await expect(card).toContainText("(Europe/Minsk)");
   await expect(card).toContainText(typeName);
   await expect(card).toContainText(guestContact);
+  await expect(card).toContainText(`Тема разговора: ${guestTopic}`);
+});
+
+test("гость записывается без темы разговора: пустая тема не показывается", async ({ page }) => {
+  const typeName = "Консультация без темы e2e";
+  const guestName = "Борис Сидоров";
+  const guestContact = "boris@example.com";
+
+  await createMeetingType(page, typeName);
+  const { dateLabel, slotTime } = await bookMeeting(page, {
+    typeName,
+    guestName,
+    guestContact,
+  });
+
+  const success = page.locator(".success-details");
+  await expect(success).toContainText(typeName);
+  await expect(success).toContainText(guestName);
+  await expect(success).toContainText(guestContact);
+  await expect(success).not.toContainText("Тема разговора");
+
+  await page.goto("/owner");
+  const card = page.getByRole("listitem").filter({ hasText: guestName });
+  await expect(card).toHaveCount(1);
+  await expect(card).toContainText(`${dateLabel}, ${slotTime}–`);
+  await expect(card).toContainText("(Europe/Minsk)");
+  await expect(card).toContainText(typeName);
+  await expect(card).toContainText(guestContact);
+  await expect(card).not.toContainText("Тема разговора");
 });
