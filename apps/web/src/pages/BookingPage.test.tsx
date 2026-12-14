@@ -352,17 +352,27 @@ describe("страница записи", () => {
       expect(screen.getByLabelText("Контакт")).toHaveValue("");
     });
 
-    it("при 409 сохраняет ввод, сбрасывает слот и перезагружает слоты", async () => {
+    it("при 409 сохраняет ввод, включая тему, сбрасывает слот и перезагружает слоты", async () => {
       bookMeetingMock.mockRejectedValue({
         code: "slot_conflict",
         message: "Это время уже занято.",
       });
       await openForm();
       fill("Анна", "@anna");
+      fireEvent.change(screen.getByLabelText("Тема разговора"), {
+        target: { value: "Вопрос по оплате" },
+      });
       fetchSlotsMock.mockResolvedValue([slots[1]!]);
 
       fireEvent.click(screen.getByRole("button", { name: "Записаться" }));
 
+      expect(bookMeetingMock).toHaveBeenCalledWith({
+        meetingTypeId: "type-1",
+        startAt: "2026-12-04T10:00:00+03:00",
+        guestName: "Анна",
+        guestContact: "@anna",
+        guestTopic: "Вопрос по оплате",
+      });
       expect(await screen.findByText("Это время уже заняли. Выберите другое.")).toBeInTheDocument();
       await waitFor(() =>
         expect(screen.queryByRole("button", { name: "10:00" })).not.toBeInTheDocument(),
@@ -375,6 +385,7 @@ describe("страница записи", () => {
       fireEvent.click(screen.getByRole("button", { name: "10:30" }));
       expect(screen.getByLabelText("Имя")).toHaveValue("Анна");
       expect(screen.getByLabelText("Контакт")).toHaveValue("@anna");
+      expect(screen.getByLabelText("Тема разговора")).toHaveValue("Вопрос по оплате");
     });
 
     it("при 400 показывает ошибки полей и сохраняет ввод", async () => {

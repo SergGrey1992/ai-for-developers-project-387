@@ -306,6 +306,33 @@ describe("POST /meetings: пересечения", () => {
     });
   });
 
+  it("при 409 с темой не создаёт вторую встречу и не меняет существующую", async () => {
+    const app = await startApp();
+    const typeId = await createType(app, 30);
+    const first = await book(app, typeId, "2026-12-04T10:00:00+03:00", {
+      guestName: "Анна",
+      guestContact: "@anna",
+      guestTopic: "Первая тема",
+    });
+    expect(first.statusCode).toBe(201);
+    const before = (await app.inject({ method: "GET", url: "/meetings" })).json();
+
+    const conflict = await book(app, typeId, "2026-12-04T10:00:00+03:00", {
+      guestName: "Борис",
+      guestContact: "@boris",
+      guestTopic: "Вторая тема",
+    });
+    const after = (await app.inject({ method: "GET", url: "/meetings" })).json();
+    await app.close();
+
+    expect(conflict.statusCode).toBe(409);
+    expect(conflict.json()).toEqual({
+      code: "slot_conflict",
+      message: "Это время уже занято.",
+    });
+    expect(after).toEqual(before);
+  });
+
   it("запрещает частичное пересечение с началом занятого интервала", async () => {
     const { app, type45 } = await setup();
 
