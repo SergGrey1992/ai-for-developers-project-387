@@ -180,22 +180,35 @@ describe("POST /meetings: валидация", () => {
     });
   }
 
-  it("возвращает 400 для темы с переносом строки с понятным сообщением", async () => {
-    const app = await startApp();
-    const typeId = await createType(app, 30);
+  it.each([
+    ["LF", "\n"],
+    ["CRLF", "\r\n"],
+  ])(
+    "возвращает 400 для темы с внутренним переносом (%s), оставляет слот свободным и принимает корректную тему",
+    async (_lineBreakName, lineBreak) => {
+      const app = await startApp();
+      const typeId = await createType(app, 30);
 
-    const response = await book(app, typeId, "2026-12-04T10:00:00+03:00", {
-      guestTopic: "Вопрос\nпо расписанию",
-    });
-    await app.close();
+      const response = await book(app, typeId, "2026-12-04T10:00:00+03:00", {
+        guestTopic: `Вопрос${lineBreak}по расписанию`,
+      });
+      expect(response.statusCode).toBe(400);
+      expect(response.json()).toEqual({
+        code: "validation_error",
+        message: "Проверьте правильность заполнения полей.",
+        fieldErrors: [{ field: "guestTopic", message: "Тема должна быть в одну строку." }],
+      });
+      expect(await freeStarts(app, typeId)).toContain("10:00");
 
-    expect(response.statusCode).toBe(400);
-    expect(response.json()).toEqual({
-      code: "validation_error",
-      message: "Проверьте правильность заполнения полей.",
-      fieldErrors: [{ field: "guestTopic", message: "Тема должна быть в одну строку." }],
-    });
-  });
+      const retry = await book(app, typeId, "2026-12-04T10:00:00+03:00", {
+        guestTopic: "Вопрос по расписанию",
+      });
+      await app.close();
+
+      expect(retry.statusCode).toBe(201);
+      expect(retry.json()).toMatchObject({ guestTopic: "Вопрос по расписанию" });
+    },
+  );
 
   it("возвращает 400 для темы длиннее 200 символов с понятным сообщением", async () => {
     const app = await startApp();
