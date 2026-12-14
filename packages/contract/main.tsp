@@ -161,6 +161,10 @@ model CreateMeetingRequest {
   @minLength(1)
   @maxLength(200)
   guestContact: string;
+
+  @doc("Тема разговора: необязательный короткий текст о предмете звонка.")
+  @maxLength(200)
+  guestTopic?: string;
 }
 
 @doc("Встреча, созданная гостем.")
@@ -188,6 +192,10 @@ model Meeting {
 
   @doc("Контакт гостя.")
   guestContact: string;
+
+  @doc("Тема разговора, если гость её указал.")
+  @maxLength(200)
+  guestTopic?: string;
 }
 
 @doc("Единый формат ошибки API.")

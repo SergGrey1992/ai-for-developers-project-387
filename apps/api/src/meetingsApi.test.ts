@@ -91,6 +91,56 @@ describe("POST /meetings: успех", () => {
     expect(response.json()).toMatchObject({ guestName: "Анна", guestContact: "anna@example.com" });
   });
 
+  it("создаёт встречу с темой разговора и обрезает пробелы", async () => {
+    const app = await startApp();
+    const typeId = await createType(app, 30);
+
+    const response = await book(app, typeId, "2026-12-04T10:00:00+03:00", {
+      guestTopic: "  Вопрос по оплате  ",
+    });
+    await app.close();
+
+    expect(response.statusCode).toBe(201);
+    expect(response.json()).toMatchObject({ guestTopic: "Вопрос по оплате" });
+  });
+
+  it("создаёт встречу с темой разговора длиной ровно 200 символов", async () => {
+    const app = await startApp();
+    const typeId = await createType(app, 30);
+
+    const response = await book(app, typeId, "2026-12-04T10:00:00+03:00", {
+      guestTopic: "а".repeat(200),
+    });
+    await app.close();
+
+    expect(response.statusCode).toBe(201);
+    expect(response.json()).toMatchObject({ guestTopic: "а".repeat(200) });
+  });
+
+  it("создаёт встречу без темы и не возвращает поле guestTopic", async () => {
+    const app = await startApp();
+    const typeId = await createType(app, 30);
+
+    const response = await book(app, typeId, "2026-12-04T10:00:00+03:00");
+    await app.close();
+
+    expect(response.statusCode).toBe(201);
+    expect(response.json()).not.toHaveProperty("guestTopic");
+  });
+
+  it("сохраняет тему из одних пробелов как отсутствующую", async () => {
+    const app = await startApp();
+    const typeId = await createType(app, 30);
+
+    const response = await book(app, typeId, "2026-12-04T10:00:00+03:00", {
+      guestTopic: "   ",
+    });
+    await app.close();
+
+    expect(response.statusCode).toBe(201);
+    expect(response.json()).not.toHaveProperty("guestTopic");
+  });
+
   it("занятый слот исчезает из выдачи слотов", async () => {
     const app = await startApp();
     const typeId = await createType(app, 30);
@@ -129,6 +179,25 @@ describe("POST /meetings: валидация", () => {
       expect(body.fieldErrors.map((item) => item.field)).toEqual([field]);
     });
   }
+
+  it("возвращает 400 для темы длиннее 200 символов с понятным сообщением", async () => {
+    const app = await startApp();
+    const typeId = await createType(app, 30);
+
+    const response = await book(app, typeId, "2026-12-04T10:00:00+03:00", {
+      guestTopic: "а".repeat(201),
+    });
+    await app.close();
+
+    expect(response.statusCode).toBe(400);
+    expect(response.json()).toEqual({
+      code: "validation_error",
+      message: "Проверьте правильность заполнения полей.",
+      fieldErrors: [
+        { field: "guestTopic", message: "Тема не должна быть длиннее 200 символов." },
+      ],
+    });
+  });
 
   it("возвращает 400 при отсутствии обязательных полей", async () => {
     const app = await startApp();
