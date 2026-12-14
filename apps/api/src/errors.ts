@@ -49,6 +49,7 @@ const fieldMessages: Record<string, Record<string, string>> = {
   },
   guestTopic: {
     maxLength: "Тема не должна быть длиннее 200 символов.",
+    pattern: "Тема должна быть в одну строку.",
     type: "Тема должна быть строкой.",
   },
   date: {

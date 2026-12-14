@@ -162,8 +162,9 @@ model CreateMeetingRequest {
   @maxLength(200)
   guestContact: string;
 
-  @doc("Тема разговора: необязательный короткий текст о том, о чём гость хочет поговорить.")
+  @doc("Тема разговора: необязательный короткий однострочный текст о том, о чём гость хочет поговорить.")
   @maxLength(200)
+  @pattern("^[^\\r\\n]*$")
   guestTopic?: string;
 }
 
@@ -195,6 +196,7 @@ model Meeting {
 
   @doc("Тема разговора, если гость её указал.")
   @maxLength(200)
+  @pattern("^[^\\r\\n]*$")
   guestTopic?: string;
 }
 

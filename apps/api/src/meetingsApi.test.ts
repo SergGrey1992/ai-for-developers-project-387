@@ -180,6 +180,23 @@ describe("POST /meetings: валидация", () => {
     });
   }
 
+  it("возвращает 400 для темы с переносом строки с понятным сообщением", async () => {
+    const app = await startApp();
+    const typeId = await createType(app, 30);
+
+    const response = await book(app, typeId, "2026-12-04T10:00:00+03:00", {
+      guestTopic: "Вопрос\nпо расписанию",
+    });
+    await app.close();
+
+    expect(response.statusCode).toBe(400);
+    expect(response.json()).toEqual({
+      code: "validation_error",
+      message: "Проверьте правильность заполнения полей.",
+      fieldErrors: [{ field: "guestTopic", message: "Тема должна быть в одну строку." }],
+    });
+  });
+
   it("возвращает 400 для темы длиннее 200 символов с понятным сообщением", async () => {
     const app = await startApp();
     const typeId = await createType(app, 30);
