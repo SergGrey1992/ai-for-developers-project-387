@@ -71,10 +71,10 @@ class HandoffTest(unittest.TestCase):
         subprocess.run(["git", "clone", "-q", remote, publisher], check=True)
         return original, remote, publisher
 
-    @patch.dict("os.environ", {"REPO": "owner/repo", "RUN_URL": "https://example.com/run",
-                               "RUN_ID": "123", "BASE_BRANCH": "main"})
+    @patch.dict("os.environ", {"REPO": "owner/repo", "RUN_ID": "123", "BASE_BRANCH": "main"}, clear=False)
     @patch.object(result, "api", return_value="https://example.com/pr")
     def test_patch_and_push_to_new_branch_and_draft_pr(self, api):
+        result.os.environ.pop("RUN_URL", None)
         original, remote, publisher = self.branch_fixture()
         file = Path(original) / "apps" / "test.txt"
         file.write_text("control\n")

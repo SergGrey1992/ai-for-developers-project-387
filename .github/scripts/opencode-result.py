@@ -60,8 +60,8 @@ def publish(mode, directory):
     result = json.loads((directory / "result.json").read_text())
     validate(mode, result)
     repo = os.environ["REPO"]
-    run_url = os.environ["RUN_URL"]
     if mode == "comment":
+        run_url = os.environ["RUN_URL"]
         number = int(os.environ["NUMBER"])
         body = f"<!-- opencode-agent-reply -->\n\n{result['comment']}\n\n[Логи запуска]({run_url})"
         print(api(f"repos/{repo}/issues/{number}/comments", {"body": body}))
