@@ -201,56 +201,22 @@ mise run test:e2e   # Playwright: настоящие API и web в Chromium
 
 ## OpenCode в комментариях
 
-Workflow `.github/workflows/opencode.yml` запускает [OpenCode](https://opencode.ai/docs/github/) прямо на раннере GitHub Actions по команде в комментарии. Агент читает issue или pull request, отвечает в ветке и может предложить изменения. Официальная GitHub-интеграция OpenCode описана в V1-документации; action `anomalyco/opencode/github@latest` устанавливает OpenCode 1.x.
+Workflow `.github/workflows/opencode.yml` запускает OpenCode CLI `2.5.1` через OpenCode Console. Агент читает исходное обсуждение и возвращает ответ в GitHub.
 
-### События и команды
+### События и доступ
 
-Workflow реагирует только на новые комментарии:
+- `issue_comment` реагирует на новый комментарий к issue или PR, а `pull_request_review_comment` — на новый комментарий к строке diff.
+- Команды `/oc <запрос>` и `/opencode <запрос>` принимаются в начале комментария или после пробела. Выполнение доступно человеку с правом записи в репозиторий. PR из форков пропускаются.
+- Тайм-аут задания составляет 30 минут. Для одного issue или PR одновременно выполняется один вызов. GitHub хранит один ожидающий вызов для этого обсуждения и заменяет его при поступлении нового.
 
-- `issue_comment` — комментарий к issue или pull request;
-- `pull_request_review_comment` — комментарий к строке кода в pull request.
+### Модель, секреты и скиллы
 
-Команда должна начинать комментарий или идти после пробела: `/oc ...` или `/opencode ...`. Регистр команд — строчный.
+- `OPENCODE_API_KEY` — ключ [OpenCode Console](https://opencode.ai/console) из пространства **Hexlet Students** для модели `opencode/deepseek-v4.1-flash`.
+- `AGENT_GITHUB_TOKEN` — fine-grained PAT с доступом к этому репозиторию и правами **Contents: Read and write** и **Pull requests: Read and write**. Он используется для checkout, отправки веток и создания PR. Встроенный `GITHUB_TOKEN` передаётся как `GH_TOKEN` для чтения обсуждений, публикации issue и комментариев.
+- Оба значения добавляются через **Settings → Secrets and variables → Actions → New repository secret**.
+- Workflow устанавливает набор скиллов `mattpocock/skills` и проверяет, что в репозитории есть `triage`, `to-spec`, `to-tickets`, `implement-spec` и `docs/agents/`. Для файловых инструментов доступ за пределы репозитория разрешён только к установленным скиллам. Интерактивные вопросы в CLI отключены.
 
-### Кто может запускать
-
-- Только участники с `author_association` `OWNER`, `MEMBER` или `COLLABORATOR`. Окончательную проверку прав `admin`/`write` выполняет сам OpenCode.
-- Комментарии ботов игнорируются (`comment.user.type != 'Bot'`).
-- Pull request из fork отклоняется до запуска агента: шаг проверки идёт раньше `actions/checkout` и раньше шага с `OPENCODE_API_KEY`, поэтому ключ модели в fork PR не передаётся. Для PR из этого же репозитория источник проверяется через `gh` и `GITHUB_TOKEN`.
-
-### Права и ограничения
-
-- `contents: read` — чтение репозитория.
-- `id-token: write` — обмен OIDC-токена на токен GitHub App `opencode-agent`; этот токен OpenCode использует для комментариев и push.
-- `issues: write` — комментарии в issue и pull request через `gh`.
-- `actions/checkout` выполняется с `persist-credentials: false`.
-- `timeout-minutes: 30` ограничивает длительность запуска.
-- `concurrency` с ключом по номеру issue или PR: одновременно выполняется не больше одного запуска, новые команды встают в очередь (`cancel-in-progress: false`).
-- `external_directory: deny` задан в проектном `opencode.jsonc` и дополнительно передаётся в Actions через `OPENCODE_PERMISSION`. Это запрещает агенту доступ к путям вне репозитория; дублирование в workflow гарантирует правило даже при другом наборе конфигов на раннере. V1-ветка action читает `opencode.jsonc` и накладывает `OPENCODE_PERMISSION` поверх него.
-
-### Скиллы и документация
-
-Перед запуском отдельный шаг проверяет, что на раннере есть проектные скиллы `.agents/skills/to-spec`, `.agents/skills/to-tickets`, `.agents/skills/implement-spec` и каталог `docs/agents/`. OpenCode обнаруживает скиллы в `.agents/skills/<name>/SKILL.md` автоматически.
-
-### Модель и секрет
-
-- Модель: `opencode/deepseek-v4.1-flash` (OpenCode Console, провайдер `opencode`). Модель платная: $0.12 за 1 млн входных токенов, $0.0024 за 1 млн кэшированных входных и $0.48 за 1 млн выходных. Цены — из `https://opencode.ai/inference/v1/models` на 11.12.2026.
-- В пространстве **Hexlet Students** у студента личный бюджет $20 в месяц. Запросы из GitHub Actions тратят его так же, как запросы в терминале; остаток виден в Console на вкладке **Overview**.
-- Хекслет рекомендует `deepseek-v4.1-flash` для автоматических проверок: она справляется с ревью и стоит заметно дешевле `gpt-5.3-codex`. Если нужно максимальное качество, модель можно заменить на `opencode/gpt-5.3-codex`, но расход бюджета будет выше. Этот workflow запускается только по команде, поэтому каждый запуск всё равно списывается с бюджета.
-- Секрет: `OPENCODE_API_KEY`. Ключ создаётся в [OpenCode Console](https://opencode.ai/console): меню аккаунта → **Account** → **Personal API keys** → **Add API key**. В поле **Workspace** выберите **Hexlet Students**, иначе запросы уйдут в личное пространство. Скопируйте ключ (`oc_sk_...`) сразу после создания — он показывается один раз.
-- Добавьте ключ в **Settings → Secrets and variables → Actions → New repository secret** с именем `OPENCODE_API_KEY`; в workflow и репозитории ключ не хранится.
-
-Если в логах появилось `429 Policy budget exceeded`, месячный бюджет исчерпан: новый ключ не поможет, нужно дождаться первого числа или обратиться к куратору. `401` означает, что ключ истёк или отозван.
-
-Для стандартной авторизации установите GitHub App [opencode-agent](https://github.com/apps/opencode-agent) на репозиторий. Без него `id-token: write` не обменяется на токен приложения.
-
-Подробности про пространство Hexlet Students, бюджет и ключ для Actions — в [справке Хекслета](https://help.hexlet.io/ai/opencode).
-
-### Где смотреть результаты
-
-- Ответ агента и ссылки на запуск появляются в комментарии к issue или pull request.
-- Логи и статус запуска — в **Actions → opencode**.
-- Публикация сессий отключена (`share: false`), поэтому ссылка на сессию OpenCode в комментарий не добавляется.
+Итоговый ответ появляется в обсуждении GitHub, статус и логи — в **Actions → opencode**. Например, `/oc прочитай docs/agents/ и назови трекер, доступные скиллы и команду проверок`.
 
 ## Автотриаж GitHub Issues
 
