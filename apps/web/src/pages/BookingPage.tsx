@@ -49,11 +49,13 @@ type GuestFormErrors = {
   booking?: string[];
 };
 
-function validateGuest(
-  guestName: string,
-  guestContact: string,
-  guestTopic: string,
-): GuestFormErrors {
+type GuestFormValues = {
+  guestName: string;
+  guestContact: string;
+  guestTopic: string;
+};
+
+function validateGuest({ guestName, guestContact, guestTopic }: GuestFormValues): GuestFormErrors {
   const errors: GuestFormErrors = {};
   if (guestName.length === 0) {
     errors.guestName = "Укажите имя.";
@@ -65,6 +67,9 @@ function validateGuest(
   } else if (guestContact.length > 200) {
     errors.guestContact = "Контакт не должен быть длиннее 200 символов.";
   }
+  // Браузерный maxLength ограничивает обычный ввод, а клиентская проверка страхует
+  // значения, попавшие в состояние сверх лимита (например, программно), и даёт
+  // понятную ошибку до запроса.
   if (guestTopic.length > 200) {
     errors.guestTopic = "Тема не должна быть длиннее 200 символов.";
   }
@@ -190,7 +195,11 @@ export function BookingPage({ now }: BookingPageProps) {
     const trimmedName = guestName.trim();
     const trimmedContact = guestContact.trim();
     const trimmedTopic = guestTopic.trim();
-    const errors = validateGuest(trimmedName, trimmedContact, trimmedTopic);
+    const errors = validateGuest({
+      guestName: trimmedName,
+      guestContact: trimmedContact,
+      guestTopic: trimmedTopic,
+    });
     setGuestErrors(errors);
     setSubmitMessage(null);
     if (Object.keys(errors).length > 0) return;

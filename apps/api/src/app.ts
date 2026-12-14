@@ -135,7 +135,6 @@ export function buildApp(options: BuildAppOptions = {}) {
         return;
       }
 
-      const normalizedTopic = guestTopic?.trim();
       const meeting = {
         id: randomUUID(),
         meetingTypeId: meetingType.id,
@@ -145,7 +144,7 @@ export function buildApp(options: BuildAppOptions = {}) {
         durationMinutes: meetingType.durationMinutes,
         guestName,
         guestContact,
-        ...(normalizedTopic ? { guestTopic: normalizedTopic } : {}),
+        ...(guestTopic ? { guestTopic } : {}),
       };
       meetings.add(meeting);
       reply.code(201).send(meeting);

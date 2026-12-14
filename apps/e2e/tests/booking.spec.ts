@@ -61,6 +61,37 @@ async function bookMeeting(
   return { dateLabel, slotTime };
 }
 
+async function expectSuccessDetails(
+  page: Page,
+  details: { typeName: string; guestName: string; guestContact: string },
+) {
+  const success = page.locator(".success-details");
+  await expect(success).toContainText(details.typeName);
+  await expect(success).toContainText(details.guestName);
+  await expect(success).toContainText(details.guestContact);
+  return success;
+}
+
+async function expectOwnerCard(
+  page: Page,
+  details: {
+    typeName: string;
+    guestName: string;
+    guestContact: string;
+    dateLabel: string;
+    slotTime: string;
+  },
+) {
+  await page.goto("/owner");
+  const card = page.getByRole("listitem").filter({ hasText: details.guestName });
+  await expect(card).toHaveCount(1);
+  await expect(card).toContainText(`${details.dateLabel}, ${details.slotTime}–`);
+  await expect(card).toContainText("(Europe/Minsk)");
+  await expect(card).toContainText(details.typeName);
+  await expect(card).toContainText(details.guestContact);
+  return card;
+}
+
 test("гость записывается с темой разговора, владелец видит её в предстоящей встрече", async ({
   page,
 }) => {
@@ -77,20 +108,17 @@ test("гость записывается с темой разговора, вл
     guestTopic,
   });
 
-  const success = page.locator(".success-details");
-  await expect(success).toContainText(typeName);
-  await expect(success).toContainText(guestName);
-  await expect(success).toContainText(guestContact);
+  const success = await expectSuccessDetails(page, { typeName, guestName, guestContact });
   await expect(success).toContainText("Тема разговора");
   await expect(success).toContainText(guestTopic);
 
-  await page.goto("/owner");
-  const card = page.getByRole("listitem").filter({ hasText: guestName });
-  await expect(card).toHaveCount(1);
-  await expect(card).toContainText(`${dateLabel}, ${slotTime}–`);
-  await expect(card).toContainText("(Europe/Minsk)");
-  await expect(card).toContainText(typeName);
-  await expect(card).toContainText(guestContact);
+  const card = await expectOwnerCard(page, {
+    typeName,
+    guestName,
+    guestContact,
+    dateLabel,
+    slotTime,
+  });
   await expect(card).toContainText(`Тема разговора: ${guestTopic}`);
 });
 
@@ -106,18 +134,15 @@ test("гость записывается без темы разговора: п
     guestContact,
   });
 
-  const success = page.locator(".success-details");
-  await expect(success).toContainText(typeName);
-  await expect(success).toContainText(guestName);
-  await expect(success).toContainText(guestContact);
+  const success = await expectSuccessDetails(page, { typeName, guestName, guestContact });
   await expect(success).not.toContainText("Тема разговора");
 
-  await page.goto("/owner");
-  const card = page.getByRole("listitem").filter({ hasText: guestName });
-  await expect(card).toHaveCount(1);
-  await expect(card).toContainText(`${dateLabel}, ${slotTime}–`);
-  await expect(card).toContainText("(Europe/Minsk)");
-  await expect(card).toContainText(typeName);
-  await expect(card).toContainText(guestContact);
+  const card = await expectOwnerCard(page, {
+    typeName,
+    guestName,
+    guestContact,
+    dateLabel,
+    slotTime,
+  });
   await expect(card).not.toContainText("Тема разговора");
 });

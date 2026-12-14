@@ -162,7 +162,7 @@ model CreateMeetingRequest {
   @maxLength(200)
   guestContact: string;
 
-  @doc("Тема разговора: необязательный короткий текст о предмете звонка.")
+  @doc("Тема разговора: необязательный короткий текст о том, о чём гость хочет поговорить.")
   @maxLength(200)
   guestTopic?: string;
 }
