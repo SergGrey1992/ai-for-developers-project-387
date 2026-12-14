@@ -133,7 +133,7 @@ jobs:
         run: |
           mkdir .audit
           printf '%s\n' '.audit/' >> .git/info/exclude
-          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT"
           jq -e --arg mode "$AUDIT_MODE" --arg sha "$GITHUB_SHA" --arg run "$run_url" '
             if .runtimeError then
               error(.runtimeError.message // "Lighthouse could not audit the page")
@@ -241,6 +241,30 @@ jobs:
             printf '## Lighthouse · %s\n\n' "$AUDIT_MODE"
             cat "$RUNNER_TEMP/lighthouse-summary.md"
           } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Verify published findings
+        if: steps.evidence.outputs.writable == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/issues?state=all&per_page=100" |
+            jq -er --slurpfile audit .audit/input.json '
+              $audit[0] as $report
+              | [$report.findings[] | select(.existing | length == 0) | .marker] as $expected
+              | [.[][] | select(.pull_request == null and ((.body // "") | contains($report.run)))
+                 | .body as $body
+                 | {url:.html_url, title, markers:[$expected[] | select(. as $marker | $body | contains($marker))]}]
+              | if $report.mode == "training" and length != 1 then
+                  error("Expected exactly one issue linked to the training run")
+                elif any(.[]; (.markers | length) != 1 or
+                  ($report.mode == "training" and (.title | startswith("[Учебный Lighthouse]") | not))) then
+                  error("A published issue is missing its audit marker or training prefix")
+                elif ([.[].markers[]] | group_by(.) | any(.[]; length > 1)) then
+                  error("The same finding was published more than once")
+                else
+                  "Verified issue links: " + ([.[].url] | join(", "))
+                end
+            '
 
       - name: Upload analysis
         uses: actions/upload-artifact@v4
