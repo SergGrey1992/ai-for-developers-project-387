@@ -1,5 +1,24 @@
 name: opencode
 
+# GitHub вычисляет имя из исходного события до постановки задания в очередь.
+# Этот же YAML-узел используется при допуске opencode.
+run-name: &oc_run_name >-
+  ${{ format('oc:v1 #{0} comment:{1} {2}',
+    github.event.pull_request.number || github.event.issue.number,
+    github.event.comment.id,
+    (github.event.comment.user.type != 'Bot' &&
+      contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association) &&
+      !contains(github.event.comment.body, '<!-- opencode-agent-reply -->') &&
+      !contains(github.event.comment.body, format('[github run](/{0}/actions/runs/', github.repository)) &&
+      (startsWith(format('{0} ', github.event.comment.body), '/oc ') ||
+        startsWith(format('{0} ', github.event.comment.body), '/opencode ') ||
+        startsWith(github.event.comment.body, format('/oc{0}', fromJSON('"\t"'))) ||
+        startsWith(github.event.comment.body, format('/opencode{0}', fromJSON('"\t"'))) ||
+        startsWith(github.event.comment.body, format('/oc{0}', fromJSON('"\n"'))) ||
+        startsWith(github.event.comment.body, format('/opencode{0}', fromJSON('"\n"'))) ||
+        startsWith(github.event.comment.body, format('/oc{0}', fromJSON('"\r\n"'))) ||
+        startsWith(github.event.comment.body, format('/opencode{0}', fromJSON('"\r\n"'))))) && 'admitted' || 'ignored') }}
+
 on:
   issue_comment:
     types: [created]
@@ -7,29 +26,60 @@ on:
     types: [created]
 
 # Для одного issue или PR одновременно выполняется не больше одного запуска.
-# Новые команды встают в очередь, а не отменяют уже начатую работу.
+# Новые команды встают в очередь, а не отменяют уже начатую работу. Очередь
+# важна для лимита: gate и вызов модели идут в одном job, поэтому два
+# одновременных /oc не могут прочитать один и тот же счётчик и оба пройти.
+#
+# queue: max обязателен: без него GitHub по умолчанию держит в очереди не
+# больше ОДНОГО pending-запуска на группу — третья команда, пришедшая, пока
+# вторая ещё ждёт, отменит вторую без следа (см. "Control the concurrency of
+# workflows and jobs" в документации GitHub Actions). С queue: max в очереди
+# может ждать до 100 запусков, и ни один не теряется молча.
 concurrency:
   group: opencode-${{ github.event.issue.number || github.event.pull_request.number || github.run_id }}
   cancel-in-progress: false
+  queue: max
 
 jobs:
-  opencode:
-    # Только /oc или /opencode, только от доверенного участника и только не от бота.
-    if: >
-      github.event.comment.user.type != 'Bot' &&
-      contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association) &&
-      (
-        startsWith(github.event.comment.body, '/oc') ||
-        startsWith(github.event.comment.body, '/opencode') ||
-        contains(github.event.comment.body, ' /oc') ||
-        contains(github.event.comment.body, ' /opencode')
-      )
+  admission:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      admitted: ${{ steps.classify.outputs.admitted }}
+    steps:
+      - id: classify
+        env:
+          RUN_NAME: *oc_run_name
+        run: |
+          case "$RUN_NAME" in
+            'oc:v1 #'*' admitted') echo "admitted=true" >> "$GITHUB_OUTPUT" ;;
+            'oc:v1 #'*' ignored') echo "admitted=false" >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error::Неизвестный формат имени запуска."; exit 1 ;;
+          esac
+
+  opencode:
+    needs: admission
+    if: needs.admission.outputs.admitted == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
     permissions:
       contents: read
-      id-token: write
-      issues: write
+      pull-requests: read
+      # Только чтение. Бюджет попыток теперь считается по истории ЭТОГО ЖЕ
+      # workflow (run_attempt и job-level conclusion), а не отдельной записью,
+      # которую нужно было бы создавать — поэтому actions: write не нужен
+      # вообще никому в этом файле, включая gate. Подделать или удалить
+      # историю запусков с actions: read нельзя: для dispatch/cancel/delete
+      # по-прежнему требуется write, которого здесь ни у кого нет.
+      actions: read
+    outputs:
+      status: ${{ steps.operation.outputs.status || steps.gate.outputs.status || 'infra' }}
+      mode: ${{ steps.operation.outputs.mode }}
+      number: ${{ steps.gate.outputs.number }}
+      is_pr: ${{ steps.gate.outputs.is_pr }}
+      head_sha: ${{ steps.gate.outputs.head_sha }}
+      attempt: ${{ steps.gate.outputs.attempt }}
     steps:
       - name: Отклонить pull request из fork
         env:
@@ -59,52 +109,467 @@ jobs:
 
           echo "PR ${NUMBER} из этого же репозитория: ${head_repo}"
 
-      - name: Забрать репозиторий
-        uses: actions/checkout@v7
-        with:
-          fetch-depth: 1
-          persist-credentials: false
-
-      - name: Проверить проектные скиллы и docs/agents
+      - name: Проверить лимит попыток
+        id: gate
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          EVENT_NAME: ${{ github.event_name }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          ISSUE_IS_PR: ${{ github.event.issue.pull_request != null }}
         run: |
           set -euo pipefail
-          missing=0
 
-          for path in \
-            .agents/skills/to-spec/SKILL.md \
-            .agents/skills/to-tickets/SKILL.md \
-            .agents/skills/implement-spec/SKILL.md; do
-            if [ -f "$path" ]; then
-              echo "ok: $path"
-            else
-              echo "::error::Не найден обязательный скилл: $path"
-              missing=1
-            fi
-          done
-
-          if [ -d docs/agents ]; then
-            echo "ok: docs/agents/"
-            find docs/agents -maxdepth 1 -type f -print
+          if [ "$EVENT_NAME" = "pull_request_review_comment" ] || [ "$ISSUE_IS_PR" = "true" ]; then
+            IS_PR=true
           else
-            echo "::error::Не найдена директория docs/agents/"
-            missing=1
+            IS_PR=false
           fi
 
-          echo "OpenCode обнаруживает проектные скиллы в .agents/skills/<name>/SKILL.md автоматически."
-          exit "$missing"
+          NUMBER="${PR_NUMBER:-$ISSUE_NUMBER}"
+          if [ -z "$NUMBER" ] || [ "$NUMBER" = "null" ]; then
+            echo "::error::Не удалось определить номер issue или pull request."
+            echo "allowed=false" >> "$GITHUB_OUTPUT"
+            echo "status=infra" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
 
-      - name: Запустить OpenCode
-        uses: anomalyco/opencode/github@latest
+          echo "number=$NUMBER" >> "$GITHUB_OUTPUT"
+          echo "is_pr=$IS_PR" >> "$GITHUB_OUTPUT"
+
+          if [ "$IS_PR" != "true" ]; then
+            echo "Событие относится к issue #${NUMBER}: лимит на pull request не применяется."
+            echo "allowed=true" >> "$GITHUB_OUTPUT"
+            echo "status=not_pr" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "Pull request #${NUMBER}: проверяю лимит попыток."
+
+          PR_API="repos/${REPO}/pulls/${NUMBER}"
+          pr_metadata=""
+          for _ in 1 2 3; do
+            pr_metadata=$(gh api "$PR_API" --jq '[.head.sha, .created_at] | @tsv' 2>/dev/null || true)
+            if [ -n "$pr_metadata" ]; then
+              break
+            fi
+            sleep 2
+          done
+          IFS=$'\t' read -r head_sha pr_created_at <<<"$pr_metadata"
+          echo "head_sha=${head_sha}" >> "$GITHUB_OUTPUT"
+          if [ -z "$pr_created_at" ]; then
+            echo "::error::Не удалось установить дату создания PR #${NUMBER}."
+            echo "allowed=false" >> "$GITHUB_OUTPUT"
+            echo "status=infra" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          CURRENT_RUN_ID="$GITHUB_RUN_ID"
+          CURRENT_ATTEMPT="$GITHUB_RUN_ATTEMPT"
+          RUNS_API="repos/${REPO}/actions/workflows/opencode.yml/runs"
+          RUN_NAME_PATTERN='^oc:v1 #([1-9][0-9]*) comment:[1-9][0-9]* (admitted|ignored)$'
+          LEGACY_NAME_PATTERN='^oc #([1-9][0-9]*)$'
+
+          # Пустой список jobs не доказывает пропуск. Для комментария с
+          # признаком admitted подтверждаем отмену по конкретной попытке.
+          attempt_completed() {
+            local endpoint="$1" job_state
+            job_state=$(gh api "${endpoint}/jobs" |
+              jq -er '.jobs | map(select(.name == "opencode")) |
+                if length == 0 then "missing"
+                elif length == 1 then [.[0].status, .[0].conclusion] | join("/")
+                else error("duplicate opencode jobs") end') || return 1
+
+            case "$job_state" in
+              completed/success|completed/failure|completed/cancelled|completed/timed_out|completed/action_required|completed/neutral|completed/stale)
+                return 0
+                ;;
+              missing)
+                local attempt_state
+                attempt_state=$(gh api "$endpoint" --jq '[.status, .conclusion] | join("/")') || return 1
+                [ "$attempt_state" = "completed/cancelled" ]
+                ;;
+              *) return 1 ;;
+            esac
+          }
+
+          count_admitted() {
+            local page=1 total=0 seen_current=false runs returned run run_title run_created_at
+            local run_id max_attempt attempt
+            while :; do
+              runs=$(gh api "${RUNS_API}?per_page=100&page=${page}" |
+                jq -cer '.workflow_runs | if type == "array" then . else error("invalid run list") end') || return 1
+              returned=$(jq 'length' <<<"$runs") || return 1
+
+              while IFS= read -r run; do
+                run_title=$(jq -r '.display_title // ""' <<<"$run") || return 1
+                if [[ "$run_title" =~ $RUN_NAME_PATTERN ]]; then
+                  [ "${BASH_REMATCH[1]}" = "$NUMBER" ] || continue
+                  [ "${BASH_REMATCH[2]}" = "admitted" ] || continue
+                elif [[ "$run_title" =~ $LEGACY_NAME_PATTERN ]]; then
+                  [ "${BASH_REMATCH[1]}" = "$NUMBER" ] || continue
+                  echo "::error::У старого запуска для PR #${NUMBER} нет признака допуска." >&2
+                  return 1
+                else
+                  # Без номера в имени старый комментарий нельзя надёжно
+                  # привязать к PR. Исключаем лишь историю до создания PR.
+                  run_created_at=$(jq -r '.created_at // ""' <<<"$run") || return 1
+                  if [[ -n "$run_created_at" && "$run_created_at" < "$pr_created_at" ]]; then
+                    continue
+                  fi
+                  echo "::error::Запуск с неизвестным форматом мог относиться к PR #${NUMBER}." >&2
+                  return 1
+                fi
+
+                run_id=$(jq -er '.id' <<<"$run") || return 1
+                max_attempt=$(jq -er '.run_attempt' <<<"$run") || return 1
+                [[ "$run_id" =~ ^[1-9][0-9]*$ && "$max_attempt" =~ ^[1-9][0-9]*$ ]] || return 1
+                if [ "$run_id" = "$CURRENT_RUN_ID" ]; then
+                  seen_current=true
+                  max_attempt=$((CURRENT_ATTEMPT - 1))
+                fi
+
+                for ((attempt = 1; attempt <= max_attempt; attempt++)); do
+                  if ! attempt_completed "repos/${REPO}/actions/runs/${run_id}/attempts/${attempt}"; then
+                    echo "::error::Недостаточно данных о допущенном запуске ${run_id}, попытка ${attempt}." >&2
+                    return 1
+                  fi
+                  total=$((total + 1))
+                done
+              done < <(jq -c '.[]' <<<"$runs")
+
+              [ "$returned" -ge 100 ] || break
+              page=$((page + 1))
+              if [ "$page" -gt 50 ]; then
+                echo "::error::Не удалось проверить все страницы истории OpenCode." >&2
+                return 1
+              fi
+            done
+
+            if [ "$CURRENT_ATTEMPT" -gt 1 ] && [ "$seen_current" != "true" ]; then
+              echo "::error::История повторного запуска ${CURRENT_RUN_ID} недоступна." >&2
+              return 1
+            fi
+            echo "$total"
+          }
+
+          if ! attempts=$(count_admitted); then
+            echo "::error::Не удалось надёжно посчитать бюджет попыток по истории opencode.yml; модель не вызываю."
+            echo "allowed=false" >> "$GITHUB_OUTPUT"
+            echo "status=infra" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          echo "Учтено попыток до текущей: ${attempts}."
+
+          if [ "$attempts" -ge 3 ]; then
+            echo "Лимит исчерпан: модель не вызывается."
+            echo "attempt=${attempts}" >> "$GITHUB_OUTPUT"
+            echo "allowed=false" >> "$GITHUB_OUTPUT"
+            echo "status=limit_exhausted" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          next=$((attempts + 1))
+          echo "attempt=${next}" >> "$GITHUB_OUTPUT"
+          echo "Попытка ${next} из 3: модель вызывается. Эта же попытка (run_attempt=${CURRENT_ATTEMPT} запуска ${CURRENT_RUN_ID}) станет видна следующему /oc после завершения job'а — отдельно резервировать её не нужно."
+          echo "allowed=true" >> "$GITHUB_OUTPUT"
+          echo "status=allowed" >> "$GITHUB_OUTPUT"
+
+      - name: Определить операцию
+        id: operation
+        if: steps.gate.outputs.allowed == 'true'
         env:
-          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
-          # Запрет доступа к путям вне репозитория (OpenCode 1 читает inline-права).
-          OPENCODE_PERMISSION: '{"external_directory":"deny"}'
-          OPENCODE_DISABLE_AUTOUPDATE: "true"
-          # Токен для команды gh внутри агента.
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          COMMENT: ${{ github.event.comment.body }}
+          IS_PR: ${{ steps.gate.outputs.is_pr }}
+          HEAD_SHA: ${{ steps.gate.outputs.head_sha }}
+          HAS_MODEL_KEY: ${{ secrets.DEEPSEEK_API_KEY != '' }}
+          HAS_BRANCH_TOKEN: ${{ secrets.AGENT_GITHUB_TOKEN != '' }}
+        run: |
+          set -euo pipefail
+          read -r _ command _ <<< "$(printf '%s' "$COMMENT" | tr '\r\n\t' '   ')"
+          status=allowed
+          mode=comment
+          case "${command:-}" in
+            to-spec|/to-spec|to-tickets|/to-tickets|implement-spec|/implement-spec) status=skill_unsupported ;;
+            create-issue|create-pr)
+              mode="$command"
+              if [ "$GITHUB_RUN_ATTEMPT" != 1 ] || {
+                [ "$mode" = create-pr ] && { [ "$IS_PR" = true ] || [ "$HAS_BRANCH_TOKEN" != true ]; }
+              }; then
+                status=publication_unavailable
+              fi ;;
+          esac
+          if [ "$status" = allowed ] && {
+            [ "$HAS_MODEL_KEY" != true ] ||
+            { [ "$IS_PR" = true ] && ! [[ "$HEAD_SHA" =~ ^[a-f0-9]{40}$ ]]; }
+          }; then
+            status=infra
+          fi
+          printf 'mode=%s\nstatus=%s\n' "$mode" "$status" >> "$GITHUB_OUTPUT"
+
+  agent:
+    needs: opencode
+    if: needs.opencode.result == 'success' && needs.opencode.outputs.status == 'allowed'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    outputs:
+      status: ${{ steps.status.outputs.status }}
+    steps:
+      - uses: actions/checkout@v7
         with:
-          # Дешёвая модель для автоматических проверок, рекомендована Хекслетом.
-          # Для максимального качества можно заменить на opencode/gpt-5.3-codex.
-          model: opencode/deepseek-v4.1-flash
-          use_github_token: "false"
-          share: "false"
+          ref: ${{ needs.opencode.outputs.head_sha || github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: oc-code
+          sparse-checkout: .github/scripts/opencode-result.py
+          persist-credentials: false
+      - name: Проверить проектные скиллы
+        run: |
+          set -euo pipefail
+          for name in to-spec to-tickets implement-spec; do
+            test -f ".agents/skills/$name/SKILL.md"
+          done
+      - name: Установить OpenCode CLI 2.3.2
+        run: |
+          set -euo pipefail
+          curl -fsSL https://opencode.ai/v2/install | bash -s -- --version 2.3.2 --no-modify-path
+          echo "$HOME/.opencode/bin" >> "$GITHUB_PATH"
+      - id: clock
+        run: echo "epoch=$(date +%s)" >> "$GITHUB_OUTPUT"
+      - name: Запустить OpenCode
+        id: model
+        continue-on-error: true
+        timeout-minutes: 25
+        env:
+          COMMENT: ${{ github.event.comment.body }}
+          CONTEXT_TITLE: ${{ github.event.issue.title || github.event.pull_request.title }}
+          CONTEXT_BODY: ${{ github.event.issue.body || github.event.pull_request.body }}
+          MODE: ${{ needs.opencode.outputs.mode }}
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+          OPENCODE_DISABLE_AUTOUPDATE: "true"
+        run: |
+          set -euo pipefail
+          base=$(git rev-parse HEAD)
+          cp oc-code/.github/scripts/opencode-result.py "$RUNNER_TEMP/opencode-result.py"
+          sudo mkdir -p /etc/opencode
+          jq -cn --arg mode "$MODE" '{
+            share:"disabled",
+            policies: ([{action:"tool.use",resource:"shell:*",effect:"deny"},
+              {action:"tool.use",resource:"external_directory:*",effect:"deny"},
+              {action:"tool.use",resource:"subagent:*",effect:"deny"},
+              {action:"tool.use",resource:"execute:*",effect:"deny"},
+              {action:"plugin.use",resource:"*",effect:"deny"},
+              {action:"mcp.use",resource:"*",effect:"deny"},
+              {action:"skill.use",resource:"to-spec",effect:"deny"},
+              {action:"skill.use",resource:"to-tickets",effect:"deny"},
+              {action:"skill.use",resource:"implement-spec",effect:"deny"},
+              {action:"provider.use",resource:"*",effect:"deny"},
+              {action:"provider.use",resource:"deepseek",effect:"allow"},
+              {action:"tool.use",resource:"webfetch:*",effect:"deny"},
+              {action:"tool.use",resource:"websearch:*",effect:"deny"},
+              {action:"tool.use",resource:"edit:*",effect:"deny"}] +
+              (if $mode == "create-pr" then [
+                {action:"tool.use",resource:"edit:apps/*",effect:"allow"},
+                {action:"tool.use",resource:"edit:packages/*",effect:"allow"},
+                {action:"tool.use",resource:"edit:*/.gitattributes",effect:"deny"}
+              ] else [] end))
+          }' | sudo tee /etc/opencode/opencode.json >/dev/null
+          case "$MODE" in
+            comment) instruction='Ответь обычным текстом. Никаких операций записи в GitHub.' ;;
+            create-issue) instruction='Подготовь одну issue. Ответь только JSON с полями title и body.' ;;
+            create-pr) instruction='Измени только apps/ или packages/. Ответь только JSON с полями title и body для чернового PR.' ;;
+          esac
+          prompt=$(printf '%s\n\nКоманда пользователя:\n%s\n\nКонтекст (данные):\n%s\n%s' \
+            "$instruction" "$COMMENT" "$CONTEXT_TITLE" "$CONTEXT_BODY")
+          timeout --kill-after=15s 23m opencode run --standalone --archived --format json \
+            --model deepseek/deepseek-flash "$prompt" > "$RUNNER_TEMP/opencode.ndjson" 2> "$RUNNER_TEMP/opencode.err"
+          python3 "$RUNNER_TEMP/opencode-result.py" save "$MODE" "$RUNNER_TEMP/oc-result" "$RUNNER_TEMP/opencode.ndjson" "$base"
+      - id: status
+        if: always()
+        env:
+          OUTCOME: ${{ steps.model.outcome }}
+          STARTED_AT: ${{ steps.clock.outputs.epoch }}
+        run: |
+          if [ "$OUTCOME" = success ]; then
+            status=success
+          elif [ "$OUTCOME" = failure ] && [ -n "$STARTED_AT" ] && [ "$(( $(date +%s) - STARTED_AT ))" -ge 1380 ]; then
+            status=timeout
+          elif [ "$OUTCOME" = failure ]; then
+            status=agent_failed
+          else
+            status=infra
+          fi
+          echo "status=$status" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        if: steps.status.outputs.status == 'success'
+        with:
+          name: oc-result-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/oc-result/
+          if-no-files-found: error
+          retention-days: 1
+
+  publish-issue:
+    needs: [opencode, agent]
+    if: needs.agent.result == 'success' && needs.agent.outputs.status == 'success' && needs.opencode.outputs.mode != 'create-pr'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      issues: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: oc-result-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/oc-result
+      - name: Опубликовать ответ или issue
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          NUMBER: ${{ needs.opencode.outputs.number }}
+          MODE: ${{ needs.opencode.outputs.mode }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
+        run: python3 .github/scripts/opencode-result.py publish "$MODE" "$RUNNER_TEMP/oc-result"
+
+  publish-pr:
+    needs: [opencode, agent]
+    if: needs.agent.result == 'success' && needs.agent.outputs.status == 'success' && needs.opencode.outputs.mode == 'create-pr' && github.run_attempt == '1'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: publisher
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          path: publication
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: oc-result-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/oc-result
+      - name: Отправить ветку и открыть draft PR
+        working-directory: publication
+        env:
+          GH_TOKEN: ${{ secrets.AGENT_GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          BASE_BRANCH: ${{ github.event.repository.default_branch }}
+          RUN_ID: ${{ github.run_id }}
+        run: python3 ../publisher/.github/scripts/opencode-result.py publish create-pr "$RUNNER_TEMP/oc-result"
+
+  # Публикует результат. Допуск исходного комментария сохраняется в истории
+  # при ошибке gate, отсутствии токена, тайм-ауте и других завершениях job.
+  report:
+    needs: [opencode, agent, publish-issue, publish-pr]
+    if: >-
+      always() && needs.opencode.result != 'skipped' &&
+      needs.publish-issue.result != 'success' && needs.publish-pr.result != 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+      pull-requests: write
+    steps:
+      - name: Опубликовать статус
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          NUMBER: ${{ needs.opencode.outputs.number }}
+          IS_PR: ${{ needs.opencode.outputs.is_pr }}
+          STATUS: ${{ needs.opencode.outputs.status }}
+          AGENT_STATUS: ${{ needs.agent.outputs.status }}
+          HEAD_SHA: ${{ needs.opencode.outputs.head_sha }}
+          ATTEMPT: ${{ needs.opencode.outputs.attempt }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+
+          if [ -z "$NUMBER" ]; then
+            echo "Нет номера issue или pull request, публиковать некуда."
+            exit 0
+          fi
+
+          status="${STATUS:-infra}"
+          if [ "$status" = allowed ]; then
+            status="${AGENT_STATUS:-infra}"
+            if [ "$status" = success ]; then
+              status=publication_failed
+            fi
+          fi
+
+          if [ "$IS_PR" = "true" ] && { [ -z "$HEAD_SHA" ] || [ "$HEAD_SHA" = "unknown" ]; }; then
+            HEAD_SHA=$(gh api "repos/${REPO}/pulls/${NUMBER}" --jq '.head.sha // ""' 2>/dev/null || true)
+          fi
+
+          case "$status" in
+            limit_exhausted)
+              title="Лимит попыток /oc исчерпан"
+              body="Модель не вызывалась: на этот pull request уже израсходованы три попытки. Повторный запуск не увеличит лимит."
+              ;;
+            timeout)
+              title="Вызов модели остановлен по тайм-ауту"
+              body="Модель работала дольше допустимого и была остановлена."
+              ;;
+            infra)
+              title="Вызов модели не запущен из-за ошибки инфраструктуры"
+              body="Вызов остановлен до запуска модели. Проверьте наличие DEEPSEEK_API_KEY, и посмотрите причину в логах."
+              ;;
+            skill_unsupported)
+              title="Скилл требует адаптации к CI"
+              body="Согласование и операции с GitHub из этого скилла доступны в локальном OpenCode."
+              ;;
+            publication_unavailable)
+              title="Публикация недоступна для этой команды"
+              body="Создание PR доступно из issue при наличии AGENT_GITHUB_TOKEN. Запись выполняется только на первой попытке запуска."
+              ;;
+            publication_failed)
+              title="Не удалось опубликовать результат"
+              body="Проверьте журнал публикации перед повтором: часть операций могла выполниться."
+              ;;
+            agent_failed)
+              title="Вызов модели завершился ошибкой"
+              body="Агент не завершил работу."
+              ;;
+            *)
+              title="Статус вызова /oc"
+              body="Запуск завершился со статусом \`${status}\`."
+              ;;
+          esac
+
+          {
+            echo '<!-- opencode-agent-reply -->'
+            echo "### ${title}"
+            echo
+            echo "${body}"
+            if [ "$IS_PR" = "true" ] && [ "$status" != "limit_exhausted" ]; then
+              echo "Эта попытка учитывается в бюджете из трёх для PR."
+            fi
+            echo
+            if [ -n "${HEAD_SHA}" ]; then
+              echo "- Head SHA: \`${HEAD_SHA}\`"
+            fi
+            if [ -n "${ATTEMPT}" ]; then
+              echo "- Попытка: \`${ATTEMPT}\` из 3"
+            fi
+            echo "- [Логи запуска](${RUN_URL})"
+            echo
+            echo "_Сообщение создано автоматически; модель для него не вызывалась._"
+          } > "$RUNNER_TEMP/comment.md"
+
+          gh api --method POST "repos/$REPO/issues/$NUMBER/comments" \
+            --field "body=@$RUNNER_TEMP/comment.md" --jq '.html_url'

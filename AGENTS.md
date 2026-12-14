@@ -46,3 +46,9 @@ Default canonical labels: `needs-triage`, `needs-info`, `ready-for-agent`, `read
 ### Domain docs
 
 Single-context: `GLOSSARY.md` at the repo root and ADRs in `docs/adr/`. See `docs/agents/domain.md`.
+
+## Комментарии агента в GitHub
+
+При прямой публикации комментария через `gh` или API добавляйте первой строкой
+`<!-- opencode-agent-reply -->`. Workflow пропускает комментарии с этой меткой
+и штатные ответы OpenCode с футером запуска, даже если в тексте есть команда.
