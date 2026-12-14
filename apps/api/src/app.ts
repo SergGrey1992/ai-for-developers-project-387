@@ -112,7 +112,7 @@ export function buildApp(options: BuildAppOptions = {}) {
       );
     },
     createMeeting(request, reply) {
-      const { meetingTypeId, startAt, guestName, guestContact } = request.body;
+      const { meetingTypeId, startAt, guestName, guestContact, guestTopic } = request.body;
 
       const meetingType = meetingTypes.getById(meetingTypeId);
       if (!meetingType) {
@@ -144,6 +144,7 @@ export function buildApp(options: BuildAppOptions = {}) {
         durationMinutes: meetingType.durationMinutes,
         guestName,
         guestContact,
+        ...(guestTopic ? { guestTopic } : {}),
       };
       meetings.add(meeting);
       reply.code(201).send(meeting);

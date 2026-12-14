@@ -226,7 +226,33 @@ describe("страница владельца", () => {
     expect(item).toHaveTextContent("30 мин");
     expect(item).toHaveTextContent("Анна Иванова");
     expect(item).toHaveTextContent("@anna");
+    expect(item).not.toHaveTextContent("Тема разговора");
     expect(screen.queryByText(NO_MEETINGS)).not.toBeInTheDocument();
+  });
+
+  it("показывает тему разговора в карточке встречи, если она указана", async () => {
+    fetchMeetingTypesMock.mockResolvedValue([meetingType]);
+    fetchUpcomingMeetingsMock.mockResolvedValue([{ ...meeting, guestTopic: "Вопрос по оплате" }]);
+
+    renderOwnerPage();
+
+    const section = screen.getByRole("region", { name: "Предстоящие встречи" });
+    const item = await within(section).findByRole("listitem");
+    expect(item).toHaveTextContent("Тема разговора: Вопрос по оплате");
+    expect(item).toHaveTextContent("Анна Иванова");
+    expect(item).toHaveTextContent("@anna");
+  });
+
+  it("не показывает пустую тему разговора в карточке без темы", async () => {
+    fetchMeetingTypesMock.mockResolvedValue([]);
+    fetchUpcomingMeetingsMock.mockResolvedValue([meeting]);
+
+    renderOwnerPage();
+
+    const section = screen.getByRole("region", { name: "Предстоящие встречи" });
+    const item = await within(section).findByRole("listitem");
+    expect(item).not.toHaveTextContent("Тема разговора");
+    expect(item).toHaveTextContent("Анна Иванова");
   });
 
   it("сохраняет порядок встреч, полученный от API", async () => {

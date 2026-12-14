@@ -91,6 +91,56 @@ describe("POST /meetings: успех", () => {
     expect(response.json()).toMatchObject({ guestName: "Анна", guestContact: "anna@example.com" });
   });
 
+  it("создаёт встречу с темой разговора и обрезает пробелы", async () => {
+    const app = await startApp();
+    const typeId = await createType(app, 30);
+
+    const response = await book(app, typeId, "2026-12-04T10:00:00+03:00", {
+      guestTopic: "  Вопрос по оплате  ",
+    });
+    await app.close();
+
+    expect(response.statusCode).toBe(201);
+    expect(response.json()).toMatchObject({ guestTopic: "Вопрос по оплате" });
+  });
+
+  it("создаёт встречу с темой разговора длиной ровно 200 символов", async () => {
+    const app = await startApp();
+    const typeId = await createType(app, 30);
+
+    const response = await book(app, typeId, "2026-12-04T10:00:00+03:00", {
+      guestTopic: "а".repeat(200),
+    });
+    await app.close();
+
+    expect(response.statusCode).toBe(201);
+    expect(response.json()).toMatchObject({ guestTopic: "а".repeat(200) });
+  });
+
+  it("создаёт встречу без темы и не возвращает поле guestTopic", async () => {
+    const app = await startApp();
+    const typeId = await createType(app, 30);
+
+    const response = await book(app, typeId, "2026-12-04T10:00:00+03:00");
+    await app.close();
+
+    expect(response.statusCode).toBe(201);
+    expect(response.json()).not.toHaveProperty("guestTopic");
+  });
+
+  it("сохраняет тему из одних пробелов как отсутствующую", async () => {
+    const app = await startApp();
+    const typeId = await createType(app, 30);
+
+    const response = await book(app, typeId, "2026-12-04T10:00:00+03:00", {
+      guestTopic: "   ",
+    });
+    await app.close();
+
+    expect(response.statusCode).toBe(201);
+    expect(response.json()).not.toHaveProperty("guestTopic");
+  });
+
   it("занятый слот исчезает из выдачи слотов", async () => {
     const app = await startApp();
     const typeId = await createType(app, 30);
@@ -129,6 +179,53 @@ describe("POST /meetings: валидация", () => {
       expect(body.fieldErrors.map((item) => item.field)).toEqual([field]);
     });
   }
+
+  it.each([
+    ["LF", "\n"],
+    ["CRLF", "\r\n"],
+  ])(
+    "возвращает 400 для темы с внутренним переносом (%s), оставляет слот свободным и принимает корректную тему",
+    async (_lineBreakName, lineBreak) => {
+      const app = await startApp();
+      const typeId = await createType(app, 30);
+
+      const response = await book(app, typeId, "2026-12-04T10:00:00+03:00", {
+        guestTopic: `Вопрос${lineBreak}по расписанию`,
+      });
+      expect(response.statusCode).toBe(400);
+      expect(response.json()).toEqual({
+        code: "validation_error",
+        message: "Проверьте правильность заполнения полей.",
+        fieldErrors: [{ field: "guestTopic", message: "Тема должна быть в одну строку." }],
+      });
+      expect(await freeStarts(app, typeId)).toContain("10:00");
+
+      const retry = await book(app, typeId, "2026-12-04T10:00:00+03:00", {
+        guestTopic: "Вопрос по расписанию",
+      });
+      await app.close();
+
+      expect(retry.statusCode).toBe(201);
+      expect(retry.json()).toMatchObject({ guestTopic: "Вопрос по расписанию" });
+    },
+  );
+
+  it("возвращает 400 для темы длиннее 200 символов с понятным сообщением", async () => {
+    const app = await startApp();
+    const typeId = await createType(app, 30);
+
+    const response = await book(app, typeId, "2026-12-04T10:00:00+03:00", {
+      guestTopic: "а".repeat(201),
+    });
+    await app.close();
+
+    expect(response.statusCode).toBe(400);
+    expect(response.json()).toEqual({
+      code: "validation_error",
+      message: "Проверьте правильность заполнения полей.",
+      fieldErrors: [{ field: "guestTopic", message: "Тема не должна быть длиннее 200 символов." }],
+    });
+  });
 
   it("возвращает 400 при отсутствии обязательных полей", async () => {
     const app = await startApp();
@@ -235,6 +332,33 @@ describe("POST /meetings: пересечения", () => {
       code: "slot_conflict",
       message: "Это время уже занято.",
     });
+  });
+
+  it("при 409 с темой не создаёт вторую встречу и не меняет существующую", async () => {
+    const app = await startApp();
+    const typeId = await createType(app, 30);
+    const first = await book(app, typeId, "2026-12-04T10:00:00+03:00", {
+      guestName: "Анна",
+      guestContact: "@anna",
+      guestTopic: "Первая тема",
+    });
+    expect(first.statusCode).toBe(201);
+    const before = (await app.inject({ method: "GET", url: "/meetings" })).json();
+
+    const conflict = await book(app, typeId, "2026-12-04T10:00:00+03:00", {
+      guestName: "Борис",
+      guestContact: "@boris",
+      guestTopic: "Вторая тема",
+    });
+    const after = (await app.inject({ method: "GET", url: "/meetings" })).json();
+    await app.close();
+
+    expect(conflict.statusCode).toBe(409);
+    expect(conflict.json()).toEqual({
+      code: "slot_conflict",
+      message: "Это время уже занято.",
+    });
+    expect(after).toEqual(before);
   });
 
   it("запрещает частичное пересечение с началом занятого интервала", async () => {

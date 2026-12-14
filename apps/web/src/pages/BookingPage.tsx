@@ -42,9 +42,20 @@ function firstWorkingDate(dates: string[]): string {
   return dates.find((date) => !isWeekend(date)) ?? today ?? "";
 }
 
-type GuestFormErrors = { guestName?: string; guestContact?: string; booking?: string[] };
+type GuestFormErrors = {
+  guestName?: string;
+  guestContact?: string;
+  guestTopic?: string;
+  booking?: string[];
+};
 
-function validateGuest(guestName: string, guestContact: string): GuestFormErrors {
+type GuestFormValues = {
+  guestName: string;
+  guestContact: string;
+  guestTopic: string;
+};
+
+function validateGuest({ guestName, guestContact, guestTopic }: GuestFormValues): GuestFormErrors {
   const errors: GuestFormErrors = {};
   if (guestName.length === 0) {
     errors.guestName = "Укажите имя.";
@@ -55,6 +66,12 @@ function validateGuest(guestName: string, guestContact: string): GuestFormErrors
     errors.guestContact = "Укажите, как с вами связаться.";
   } else if (guestContact.length > 200) {
     errors.guestContact = "Контакт не должен быть длиннее 200 символов.";
+  }
+  // Браузерный maxLength ограничивает обычный ввод, а клиентская проверка страхует
+  // значения, попавшие в состояние сверх лимита (например, программно), и даёт
+  // понятную ошибку до запроса.
+  if (guestTopic.length > 200) {
+    errors.guestTopic = "Тема не должна быть длиннее 200 символов.";
   }
   return errors;
 }
@@ -92,6 +109,7 @@ export function BookingPage({ now }: BookingPageProps) {
 
   const [guestName, setGuestName] = useState("");
   const [guestContact, setGuestContact] = useState("");
+  const [guestTopic, setGuestTopic] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const submittingRef = useRef(false);
   const [submitMessage, setSubmitMessage] = useState<string | null>(null);
@@ -164,6 +182,7 @@ export function BookingPage({ now }: BookingPageProps) {
     setSelectedDate(firstWorkingDate(dates));
     setGuestName("");
     setGuestContact("");
+    setGuestTopic("");
     setSubmitMessage(null);
     setGuestErrors({});
     void loadTypes();
@@ -175,7 +194,12 @@ export function BookingPage({ now }: BookingPageProps) {
 
     const trimmedName = guestName.trim();
     const trimmedContact = guestContact.trim();
-    const errors = validateGuest(trimmedName, trimmedContact);
+    const trimmedTopic = guestTopic.trim();
+    const errors = validateGuest({
+      guestName: trimmedName,
+      guestContact: trimmedContact,
+      guestTopic: trimmedTopic,
+    });
     setGuestErrors(errors);
     setSubmitMessage(null);
     if (Object.keys(errors).length > 0) return;
@@ -188,6 +212,7 @@ export function BookingPage({ now }: BookingPageProps) {
         startAt: selectedSlot.startAt,
         guestName: trimmedName,
         guestContact: trimmedContact,
+        ...(trimmedTopic ? { guestTopic: trimmedTopic } : {}),
       });
       setMeeting(created);
     } catch (error) {
@@ -199,7 +224,11 @@ export function BookingPage({ now }: BookingPageProps) {
       } else if (apiError?.code === "validation_error") {
         const next: GuestFormErrors = {};
         for (const item of apiError.fieldErrors ?? []) {
-          if (item.field === "guestName" || item.field === "guestContact") {
+          if (
+            item.field === "guestName" ||
+            item.field === "guestContact" ||
+            item.field === "guestTopic"
+          ) {
             next[item.field] = item.message;
           } else if (item.field === "startAt" || item.field === "meetingTypeId") {
             next.booking = [...(next.booking ?? []), item.message];
@@ -247,6 +276,12 @@ export function BookingPage({ now }: BookingPageProps) {
             <dd>{meeting.guestName}</dd>
             <dt>Контакт</dt>
             <dd>{meeting.guestContact}</dd>
+            {meeting.guestTopic && (
+              <>
+                <dt>Тема разговора</dt>
+                <dd>{meeting.guestTopic}</dd>
+              </>
+            )}
           </dl>
           <div className="form-actions success-actions">
             <button className="button" type="button" onClick={handleBookAgain}>
@@ -445,6 +480,30 @@ export function BookingPage({ now }: BookingPageProps) {
                   {guestErrors.guestContact && (
                     <p className="field-error" id="guest-contact-error">
                       {guestErrors.guestContact}
+                    </p>
+                  )}
+                </div>
+                <div className="field">
+                  <label htmlFor="guest-topic">Тема разговора</label>
+                  <input
+                    id="guest-topic"
+                    type="text"
+                    value={guestTopic}
+                    maxLength={200}
+                    onChange={(event) => setGuestTopic(event.target.value)}
+                    aria-invalid={guestErrors.guestTopic ? "true" : "false"}
+                    aria-describedby={
+                      guestErrors.guestTopic
+                        ? "guest-topic-error guest-topic-hint"
+                        : "guest-topic-hint"
+                    }
+                  />
+                  <p className="field-hint" id="guest-topic-hint">
+                    Необязательно: о чём вы хотите поговорить
+                  </p>
+                  {guestErrors.guestTopic && (
+                    <p className="field-error" id="guest-topic-error">
+                      {guestErrors.guestTopic}
                     </p>
                   )}
                 </div>

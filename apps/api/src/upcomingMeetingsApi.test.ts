@@ -64,6 +64,33 @@ describe("GET /meetings", () => {
     ]);
   });
 
+  it("возвращает тему разговора только у встреч, где она указана", async () => {
+    const app = await startApp(new Date("2026-12-04T09:00:00+03:00"));
+    const typeId = await createType(app, 30);
+    await app.inject({
+      method: "POST",
+      url: "/meetings",
+      payload: {
+        meetingTypeId: typeId,
+        startAt: "2026-12-04T10:00:00+03:00",
+        guestName: "Анна",
+        guestContact: "@anna",
+        guestTopic: "Вопрос по оплате",
+      },
+    });
+    await book(app, typeId, "2026-12-04T10:30:00+03:00", "Борис");
+
+    const response = await listMeetings(app);
+    await app.close();
+
+    expect(response.statusCode).toBe(200);
+    const meetings = response.json<Record<string, unknown>[]>();
+    const withTopic = meetings.find((meeting) => meeting.guestName === "Анна");
+    const withoutTopic = meetings.find((meeting) => meeting.guestName === "Борис");
+    expect(withTopic).toMatchObject({ guestTopic: "Вопрос по оплате" });
+    expect(withoutTopic).not.toHaveProperty("guestTopic");
+  });
+
   it("отдаёт встречи по возрастанию начала независимо от порядка записи", async () => {
     const app = await startApp(new Date("2026-12-04T09:00:00+03:00"));
     const typeId = await createType(app, 30);

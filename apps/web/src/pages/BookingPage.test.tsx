@@ -193,6 +193,32 @@ describe("страница записи", () => {
       fireEvent.change(screen.getByLabelText("Контакт"), { target: { value: contact } });
     }
 
+    it("отправляет обрезанную тему разговора и показывает её в подтверждении", async () => {
+      const meetingWithTopic: Meeting = {
+        ...meeting,
+        guestTopic: "Вопрос по оплате",
+      };
+      bookMeetingMock.mockResolvedValue(meetingWithTopic);
+      await openForm();
+      fill("Анна", "@anna");
+      fireEvent.change(screen.getByLabelText("Тема разговора"), {
+        target: { value: "  Вопрос по оплате  " },
+      });
+
+      fireEvent.click(screen.getByRole("button", { name: "Записаться" }));
+
+      expect(await screen.findByText("Вы записаны")).toBeInTheDocument();
+      expect(bookMeetingMock).toHaveBeenCalledWith({
+        meetingTypeId: "type-1",
+        startAt: "2026-12-04T10:00:00+03:00",
+        guestName: "Анна",
+        guestContact: "@anna",
+        guestTopic: "Вопрос по оплате",
+      });
+      expect(screen.getByText("Тема разговора")).toBeInTheDocument();
+      expect(screen.getByText("Вопрос по оплате")).toBeInTheDocument();
+    });
+
     it("показывает поля имени и контакта только после выбора слота", async () => {
       fetchMeetingTypesMock.mockResolvedValue(meetingTypes);
       fetchSlotsMock.mockResolvedValue(slots);
@@ -207,6 +233,69 @@ describe("страница записи", () => {
       expect(screen.getByLabelText("Имя")).toBeInTheDocument();
       expect(screen.getByLabelText("Контакт")).toBeInTheDocument();
       expect(screen.getByText("Как с вами связаться")).toBeInTheDocument();
+    });
+
+    it("показывает необязательное поле темы разговора с ограничением 200 символов", async () => {
+      await openForm();
+
+      const topicInput = screen.getByLabelText("Тема разговора");
+      expect(topicInput).toHaveAttribute("type", "text");
+      expect(topicInput).toHaveAttribute("maxlength", "200");
+      expect(topicInput).not.toHaveAttribute("required");
+      expect(screen.getByText("Необязательно: о чём вы хотите поговорить")).toBeInTheDocument();
+    });
+
+    it("не отправляет тему из одних пробелов и не показывает строку в подтверждении", async () => {
+      bookMeetingMock.mockResolvedValue(meeting);
+      await openForm();
+      fill("Анна", "@anna");
+      fireEvent.change(screen.getByLabelText("Тема разговора"), { target: { value: "   " } });
+
+      fireEvent.click(screen.getByRole("button", { name: "Записаться" }));
+
+      expect(await screen.findByText("Пт, 04.12.2026, 10:00–10:30 (Europe/Minsk)")).toBeVisible();
+      expect(bookMeetingMock).toHaveBeenCalledWith({
+        meetingTypeId: "type-1",
+        startAt: "2026-12-04T10:00:00+03:00",
+        guestName: "Анна",
+        guestContact: "@anna",
+      });
+      expect(screen.queryByText("Тема разговора")).not.toBeInTheDocument();
+    });
+
+    it("не отправляет запрос и показывает ошибку, если тема длиннее 200 символов", async () => {
+      await openForm();
+      fill("Анна", "@anna");
+      fireEvent.change(screen.getByLabelText("Тема разговора"), {
+        target: { value: "а".repeat(201) },
+      });
+
+      fireEvent.click(screen.getByRole("button", { name: "Записаться" }));
+
+      expect(screen.getByText("Тема не должна быть длиннее 200 символов.")).toBeInTheDocument();
+      expect(screen.getByLabelText("Тема разговора")).toHaveAttribute("aria-invalid", "true");
+      expect(bookMeetingMock).not.toHaveBeenCalled();
+    });
+
+    it("показывает ошибку поля темы от API и сохраняет ввод", async () => {
+      bookMeetingMock.mockRejectedValue({
+        code: "validation_error",
+        message: "Проверьте правильность заполнения полей.",
+        fieldErrors: [
+          { field: "guestTopic", message: "Тема не должна быть длиннее 200 символов." },
+        ],
+      });
+      await openForm();
+      fill("Анна", "@anna");
+      fireEvent.change(screen.getByLabelText("Тема разговора"), {
+        target: { value: "Вопрос по оплате" },
+      });
+
+      fireEvent.click(screen.getByRole("button", { name: "Записаться" }));
+
+      expect(await screen.findByText("Тема не должна быть длиннее 200 символов.")).toBeVisible();
+      expect(screen.getByLabelText("Тема разговора")).toHaveAttribute("aria-invalid", "true");
+      expect(screen.getByLabelText("Тема разговора")).toHaveValue("Вопрос по оплате");
     });
 
     it("не отправляет пустые и слишком длинные значения", async () => {
@@ -243,6 +332,7 @@ describe("страница записи", () => {
       expect(screen.getByText("30 мин")).toBeInTheDocument();
       expect(screen.getByText("Анна")).toBeInTheDocument();
       expect(screen.getByText("@anna")).toBeInTheDocument();
+      expect(screen.queryByText("Тема разговора")).not.toBeInTheDocument();
       expect(screen.getByRole("link", { name: "На главную" })).toHaveAttribute("href", "/");
 
       fireEvent.click(screen.getByRole("button", { name: "Записаться ещё" }));
@@ -262,17 +352,27 @@ describe("страница записи", () => {
       expect(screen.getByLabelText("Контакт")).toHaveValue("");
     });
 
-    it("при 409 сохраняет ввод, сбрасывает слот и перезагружает слоты", async () => {
+    it("при 409 сохраняет ввод, включая тему, сбрасывает слот и перезагружает слоты", async () => {
       bookMeetingMock.mockRejectedValue({
         code: "slot_conflict",
         message: "Это время уже занято.",
       });
       await openForm();
       fill("Анна", "@anna");
+      fireEvent.change(screen.getByLabelText("Тема разговора"), {
+        target: { value: "Вопрос по оплате" },
+      });
       fetchSlotsMock.mockResolvedValue([slots[1]!]);
 
       fireEvent.click(screen.getByRole("button", { name: "Записаться" }));
 
+      expect(bookMeetingMock).toHaveBeenCalledWith({
+        meetingTypeId: "type-1",
+        startAt: "2026-12-04T10:00:00+03:00",
+        guestName: "Анна",
+        guestContact: "@anna",
+        guestTopic: "Вопрос по оплате",
+      });
       expect(await screen.findByText("Это время уже заняли. Выберите другое.")).toBeInTheDocument();
       await waitFor(() =>
         expect(screen.queryByRole("button", { name: "10:00" })).not.toBeInTheDocument(),
@@ -285,6 +385,7 @@ describe("страница записи", () => {
       fireEvent.click(screen.getByRole("button", { name: "10:30" }));
       expect(screen.getByLabelText("Имя")).toHaveValue("Анна");
       expect(screen.getByLabelText("Контакт")).toHaveValue("@anna");
+      expect(screen.getByLabelText("Тема разговора")).toHaveValue("Вопрос по оплате");
     });
 
     it("при 400 показывает ошибки полей и сохраняет ввод", async () => {
