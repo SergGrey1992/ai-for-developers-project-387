@@ -359,6 +359,7 @@ jobs:
           cp oc-code/.github/scripts/opencode-result.py "$RUNNER_TEMP/opencode-result.py"
           sudo mkdir -p /etc/opencode
           jq -cn --arg mode "$MODE" '{
+            share:"disabled",
             policies: ([{action:"tool.use",resource:"shell:*",effect:"deny"},
               {action:"tool.use",resource:"external_directory:*",effect:"deny"},
               {action:"tool.use",resource:"subagent:*",effect:"deny"},
