@@ -1,0 +1,98 @@
+name: Browser Check
+
+# Независимая браузерная проверка точного head SHA pull request на настоящих
+# API и web. Запускает весь набор Playwright с trace, поэтому после #7 сюда
+# попадут и основной, и соседний сценарии спецификации #4.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+concurrency:
+  group: browser-check-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  browser:
+    # Draft не проверяем. PR из fork пропускаем: точного head SHA нет в этом
+    # репозитории, а checkout по SHA из fork может не найти объект.
+    if: >
+      github.event.pull_request.draft == false &&
+      github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Забрать точный head SHA
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Проверить точный head SHA
+        id: sha
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+
+          actual=$(git rev-parse HEAD)
+          if [ "$actual" != "$EXPECTED_SHA" ]; then
+            echo "::error::Checkout не совпадает с head SHA PR: ожидался ${EXPECTED_SHA}, получен ${actual}."
+            exit 1
+          fi
+
+          echo "HEAD совпадает с head SHA PR: ${actual}"
+          echo "$actual" > "$RUNNER_TEMP/head-sha.txt"
+
+      - name: Установить Node.js, pnpm и зависимости
+        uses: jdx/mise-action@v5
+
+      - name: Установить зависимости и Chromium
+        run: mise run install
+
+      - name: Установить системные зависимости Chromium
+        run: mise exec -- pnpm --filter @call-calendar/e2e exec playwright install-deps chromium
+
+      - name: Сгенерировать контракт и SDK
+        run: mise run gen
+
+      - name: Запустить браузерный сценарий с trace
+        id: playwright
+        run: mise exec -- pnpm --filter @call-calendar/e2e exec playwright test --trace on --output test-results
+
+      - name: Собрать артефакт с trace и SHA
+        if: always() && steps.sha.outcome == 'success'
+        run: |
+          set -euo pipefail
+
+          mkdir -p artifacts
+          cp "$RUNNER_TEMP/head-sha.txt" artifacts/head-sha.txt
+
+          if [ -d apps/e2e/test-results ]; then
+            cp -R apps/e2e/test-results artifacts/test-results
+          else
+            echo "::warning::Playwright не создал каталог test-results."
+          fi
+
+          if [ -d apps/e2e/playwright-report ]; then
+            cp -R apps/e2e/playwright-report artifacts/playwright-report
+          fi
+
+          {
+            echo "head_sha=$(cat "$RUNNER_TEMP/head-sha.txt")"
+            echo "result=${{ steps.playwright.outcome }}"
+            echo "workflow_run=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}"
+          } > artifacts/check-info.txt
+
+          find artifacts -maxdepth 3 -type f -print
+
+      - name: Загрузить trace и SHA
+        if: always() && steps.sha.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: browser-check-${{ github.event.pull_request.head.sha }}
+          path: artifacts/
+          if-no-files-found: warn
+          retention-days: 14
