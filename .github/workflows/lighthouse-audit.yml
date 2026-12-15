@@ -247,24 +247,47 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/issues?state=all&per_page=100" |
-            jq -er --slurpfile audit .audit/input.json '
+          for attempt in 1 2 3 4 5 6; do
+            gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/issues?state=all&per_page=100" \
+              > "$RUNNER_TEMP/lighthouse-issues-verify.json"
+
+            result=$(jq -r --slurpfile audit .audit/input.json '
               $audit[0] as $report
               | [$report.findings[] | select(.existing | length == 0) | .marker] as $expected
               | [.[][] | select(.pull_request == null and ((.body // "") | contains($report.run)))
                  | .body as $body
-                 | {url:.html_url, title, markers:[$expected[] | select(. as $marker | $body | contains($marker))]}]
-              | if $report.mode == "training" and length != 1 then
-                  error("Expected exactly one issue linked to the training run")
-                elif any(.[]; (.markers | length) != 1 or
+                 | {url:.html_url, title, markers:[$expected[] | select(. as $marker | $body | contains($marker))]}] as $matches
+              | if ($matches | length) < ($expected | length) then
+                  "retry\tFound \($matches | length) of \($expected | length) expected issue(s) linked to the run"
+                elif $report.mode == "training" and ($matches | length) != 1 then
+                  "error\tExpected exactly one issue linked to the training run"
+                elif any($matches[]; (.markers | length) != 1 or
                   ($report.mode == "training" and (.title | startswith("[Учебный Lighthouse]") | not))) then
-                  error("A published issue is missing its audit marker or training prefix")
-                elif ([.[].markers[]] | group_by(.) | any(.[]; length > 1)) then
-                  error("The same finding was published more than once")
+                  "error\tA published issue is missing its audit marker or training prefix"
+                elif ([$matches[].markers[]] | group_by(.) | any(.[]; length > 1)) then
+                  "error\tThe same finding was published more than once"
                 else
-                  "Verified issue links: " + ([.[].url] | join(", "))
+                  "ok\tVerified issue links: " + ([$matches[].url] | join(", "))
                 end
-            '
+            ' < "$RUNNER_TEMP/lighthouse-issues-verify.json")
+
+            status=${result%%$'\t'*}
+            message=${result#*$'\t'}
+
+            if [ "$status" = "ok" ]; then
+              echo "$message"
+              exit 0
+            fi
+
+            if [ "$status" = "retry" ] && [ "$attempt" -lt 6 ]; then
+              echo "$message; GitHub issues API may lag after creation. Retrying in 5s ($attempt/6)..."
+              sleep 5
+              continue
+            fi
+
+            echo "$message" >&2
+            exit 1
+          done
 
       - name: Upload analysis
         uses: actions/upload-artifact@v4
